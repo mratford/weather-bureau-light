@@ -26,7 +26,7 @@
   {% for warning in warnings %}
   <article class="weather-warning warning-level-{{ warning.level|lower }}">
     <p class="weather-warning-heading">
-      <strong>{{ warning.level|title }} warning{% if warning.weather_label %}: {{ warning.weather_label }}{% endif %}</strong>
+      <strong><span class="warning-badge">{{ warning.level|title }} warning</span>{% if warning.weather_label %} {{ warning.weather_label }}{% endif %}</strong>
     </p>
     <h3>{{ warning.headline }}</h3>
     {% if warning.valid_from or warning.valid_to %}

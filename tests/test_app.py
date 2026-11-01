@@ -93,6 +93,20 @@ def test_weather_warning_for_current_site_is_rendered(client, fake_warnings):
     assert "Met Office Weather Warnings" in body
     assert "Heavy rain may cause some disruption" in body
     assert "What to expect" in body
+    assert 'class="weather-warning warning-level-yellow"' in body
+    assert '<span class="warning-badge">Yellow warning</span>' in body
+
+
+def test_warning_levels_colour_only_the_stripe_and_badge(client):
+    css = text(client.get("/static/metoffice.css"))
+    assert "--warn" not in css
+    for level in ("yellow", "amber", "red"):
+        rule = css[css.index(f".warning-level-{level} ") :][:120]
+        assert f"--level: var(--level-{level})" in rule
+        assert "--level-ink:" in rule
+    card = css[css.index(".weather-warning {") :][:300]
+    assert "color: var(--ink)" in card
+    assert "border-left: 6px solid var(--level" in card
 
 
 def test_no_weather_warning_block_when_current_site_has_none(client):

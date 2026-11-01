@@ -19,8 +19,11 @@
   --band: #f2f2f2;
   --band-strong: #e4e4e4;
   --hilite: #e8e8e8;
-  --warn: #8a5300;
-  --warn-bg: #fdf3e2;
+  /* Met Office warning levels. They appear only as the warning card's stripe and
+     badge; the warning text itself stays in --ink. */
+  --level-yellow: #ffdd00;
+  --level-amber: #ff9a00;
+  --level-red: #c8102e;
   --error: #a4262c;
   --error-bg: #fdeaea;
   --row-label-w: 15rem;
@@ -143,28 +146,36 @@ body {
 
 .warning {
   padding: 0.6rem 0.85rem; margin-bottom: 1rem; font-size: 0.9rem;
-  background: var(--warn-bg); border-left: 4px solid var(--warn); color: var(--warn);
+  background: var(--band); border-left: 4px solid var(--ink-soft); color: var(--ink);
 }
 
 .weather-warnings { margin: 0 0 1.25rem; }
 .weather-warnings > h2 {
   margin: 0; padding: 0.6rem 0.85rem; font-size: 1.1rem;
-  background: var(--warn); color: var(--warn-bg);
+  background: var(--band-strong); color: var(--ink);
+  border: 1px solid var(--rule);
 }
+/* --level is set per warning level below; an unrecognised level falls back to grey. */
 .weather-warning {
-  margin: 0; padding: 0.75rem 0.85rem; background: var(--warn-bg);
-  border: 1px solid var(--warn); border-top: 0; color: var(--ink);
+  margin: 0; padding: 0.75rem 0.85rem; background: var(--page);
+  border: 1px solid var(--rule); border-top: 0;
+  border-left: 6px solid var(--level, var(--rule)); color: var(--ink);
 }
-.weather-warning + .weather-warning { border-top: 1px solid var(--warn); }
 .weather-warning h3 { margin: 0.15rem 0 0.3rem; font-size: 1rem; }
 .weather-warning p { margin: 0.35rem 0; }
 .weather-warning ul { margin: 0.25rem 0 0.65rem; padding-left: 1.25rem; }
-.weather-warning-heading { margin-top: 0 !important; color: var(--warn); }
+.weather-warning-heading { margin-top: 0 !important; }
 .weather-warning-valid { color: var(--ink-soft); font-size: 0.85rem; }
-.warning-level-red { border-color: #a4262c; }
-.warning-level-red .weather-warning-heading { color: #a4262c; }
-.warning-level-amber { border-color: #a15c00; }
-.warning-level-amber .weather-warning-heading { color: #a15c00; }
+/* Badge ink is fixed rather than --ink so it stays readable when a palette repaints
+   the page, as Halloween does. */
+.warning-badge {
+  display: inline-block; padding: 0.1rem 0.45rem; margin-right: 0.2rem;
+  border: 1px solid rgba(0, 0, 0, 0.25); border-radius: 3px; font-weight: 700;
+  background: var(--level, var(--band-strong)); color: var(--level-ink, var(--ink));
+}
+.warning-level-yellow { --level: var(--level-yellow); --level-ink: #000000; }
+.warning-level-amber  { --level: var(--level-amber);  --level-ink: #000000; }
+.warning-level-red    { --level: var(--level-red);    --level-ink: #ffffff; }
 
 .error-box {
   padding: 0.85rem 1rem; background: var(--error-bg);
