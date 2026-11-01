@@ -22,26 +22,31 @@
 
 {% if warnings %}
 <section class="weather-warnings" aria-labelledby="warnings-heading">
-  <h2 id="warnings-heading">Met Office Weather Warnings</h2>
+  <h2 id="warnings-heading" class="visually-hidden">Met Office Weather Warnings</h2>
   {% for warning in warnings %}
   <article class="weather-warning warning-level-{{ warning.level|lower }}">
     <p class="weather-warning-heading">
       <strong><span class="warning-badge">{{ warning.level|title }} warning</span>{% if warning.weather_label %} {{ warning.weather_label }}{% endif %}</strong>
+      {% if warning.valid_from or warning.valid_to %}
+      <span class="weather-warning-valid">
+        {%- if warning.valid_from %}From {{ warning.valid_from.strftime('%H:%M on %-d %b') }}{% endif %}
+        {%- if warning.valid_to %} until {{ warning.valid_to.strftime('%H:%M on %-d %b') }}{% endif -%}
+      </span>
+      {% endif %}
     </p>
     <h3>{{ warning.headline }}</h3>
-    {% if warning.valid_from or warning.valid_to %}
-    <p class="weather-warning-valid">
-      {% if warning.valid_from %}From {{ warning.valid_from.strftime('%H:%M on %-d %b') }}{% endif %}
-      {% if warning.valid_to %} until {{ warning.valid_to.strftime('%H:%M on %-d %b') }}{% endif %}
-    </p>
-    {% endif %}
-    {% if warning.further_details %}<p>{{ warning.further_details }}</p>{% endif %}
-    {% if warning.what_to_expect %}
-    <p><strong>What to expect</strong></p>
-    <ul>{% for item in warning.what_to_expect %}<li>{{ item }}</li>{% endfor %}</ul>
-    {% endif %}
-    {% if warning.what_should_i_do %}
-    <p><strong>What should I do?</strong> {{ warning.what_should_i_do }}</p>
+    {% if warning.further_details or warning.what_to_expect or warning.what_should_i_do %}
+    <details class="weather-warning-more">
+      <summary>More about this warning</summary>
+      {% if warning.further_details %}<p>{{ warning.further_details }}</p>{% endif %}
+      {% if warning.what_to_expect %}
+      <p><strong>What to expect</strong></p>
+      <ul>{% for item in warning.what_to_expect %}<li>{{ item }}</li>{% endfor %}</ul>
+      {% endif %}
+      {% if warning.what_should_i_do %}
+      <p><strong>What should I do?</strong> {{ warning.what_should_i_do }}</p>
+      {% endif %}
+    </details>
     {% endif %}
   </article>
   {% endfor %}

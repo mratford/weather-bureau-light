@@ -150,22 +150,21 @@ body {
 }
 
 .weather-warnings { margin: 0 0 1.25rem; }
-.weather-warnings > h2 {
-  margin: 0; padding: 0.6rem 0.85rem; font-size: 1.1rem;
-  background: var(--band-strong); color: var(--ink);
-  border: 1px solid var(--rule);
-}
 /* --level is set per warning level below; an unrecognised level falls back to grey. */
 .weather-warning {
-  margin: 0; padding: 0.75rem 0.85rem; background: var(--page);
-  border: 1px solid var(--rule); border-top: 0;
+  margin: 0; padding: 0.55rem 0.85rem; background: var(--page);
+  border: 1px solid var(--rule);
   border-left: 6px solid var(--level, var(--rule)); color: var(--ink);
 }
-.weather-warning h3 { margin: 0.15rem 0 0.3rem; font-size: 1rem; }
+.weather-warning + .weather-warning { border-top: 0; }
+.weather-warning h3 { margin: 0.3rem 0 0.15rem; font-size: 1rem; }
 .weather-warning p { margin: 0.35rem 0; }
 .weather-warning ul { margin: 0.25rem 0 0.65rem; padding-left: 1.25rem; }
-.weather-warning-heading { margin-top: 0 !important; }
-.weather-warning-valid { color: var(--ink-soft); font-size: 0.85rem; }
+.weather-warning-heading { margin-top: 0 !important; margin-bottom: 0 !important; }
+.weather-warning-valid { margin-left: 0.5rem; color: var(--ink-soft); font-size: 0.85rem; }
+/* The long Met Office text is mostly generic, so it starts folded away. */
+.weather-warning-more summary { cursor: pointer; color: var(--ink-soft); font-size: 0.85rem; }
+.weather-warning-more[open] summary { margin-bottom: 0.4rem; }
 /* Badge ink is fixed rather than --ink so it stays readable when a palette repaints
    the page, as Halloween does. */
 .warning-badge {

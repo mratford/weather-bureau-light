@@ -95,6 +95,27 @@ def test_weather_warning_for_current_site_is_rendered(client, fake_warnings):
     assert "What to expect" in body
     assert 'class="weather-warning warning-level-yellow"' in body
     assert '<span class="warning-badge">Yellow warning</span>' in body
+    assert '<span class="weather-warning-valid">From 12:00 on 15 Aug until 20:00 on 15 Aug</span>' in body
+
+    folded = body.index('<details class="weather-warning-more">')
+    assert body.index("Heavy rain may cause some disruption") < folded
+    assert body.index("What to expect") > folded
+    assert body.index("Take care when travelling.") > folded
+
+
+def test_warning_without_further_text_has_nothing_to_unfold(client, fake_warnings):
+    fake_warnings.warnings.append(
+        Warning(
+            weather_types=("FOG",),
+            level="YELLOW",
+            headline="Fog patches",
+            valid_from=None,
+            valid_to=None,
+        )
+    )
+    body = text(client.get("/forecast/00350584"))
+    assert "Fog patches" in body
+    assert "<details" not in body
 
 
 def test_warning_levels_colour_only_the_stripe_and_badge(client):

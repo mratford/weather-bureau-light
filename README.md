@@ -13,7 +13,7 @@ for the temperature.
 Please note that the [Met Office terms of service][terms] prohibit this being run as a
 public instance.
 
-![The forecast page for Brentwood: a scrollable strip of day tabs, each with a weather symbol, max and min temperature and sunrise and sunset times, above an hourly table whose rows are weather symbol, chance of precipitation, temperature, feels like, likely range, wind speed and direction, wind gust, visibility, humidity, UV index and pressure.](docs/screenshot.jpg)
+![The forecast page for Brentwood: a Met Office yellow warning for fog, marked by a yellow stripe and badge with its headline and times and the full text folded away, above a scrollable strip of day tabs, each with a weather symbol, max and min temperature and sunrise and sunset times, above an hourly table whose rows are weather symbol, chance of precipitation, temperature, feels like, likely range, wind speed and direction, wind gust, visibility, humidity, UV index and pressure.](docs/screenshot.jpg)
 
 ## Setup
 
