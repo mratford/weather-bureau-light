@@ -13,6 +13,7 @@ from weather_bureau_light.sites import Site
 from weather_bureau_light.warnings import WarningsClient, WarningsError, _point_in_geometry
 
 from http_recorder import Recorder
+from warning_fixtures import feed_with, warning_document
 
 
 ISSUED_URL = "https://example.invalid/nswws/v1.1/objects/issued/current"
@@ -20,34 +21,6 @@ FEED = f'''<?xml version="1.0"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <link rel="related" href="{ISSUED_URL}" />
 </feed>'''
-
-
-def warning_document():
-    return {
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "geometry": {
-                    "type": "MultiPolygon",
-                    "coordinates": [[[
-                        [-1, 51], [1, 51], [1, 52], [-1, 52], [-1, 51]
-                    ]]],
-                },
-                "properties": {
-                    "warningStatus": "ISSUED",
-                    "warningLevel": "YELLOW",
-                    "weatherType": ["RAIN"],
-                    "warningHeadline": "Heavy rain may cause disruption",
-                    "validFromDate": "2026-09-09T12:00:00Z",
-                    "validToDate": "2026-09-09T20:00:00Z",
-                    "warningFurtherDetails": "Persistent rain is expected.",
-                    "whatToExpect": ["Some surface water."],
-                    "whatShouldIDo": "Take care when travelling.",
-                },
-            }
-        ],
-    }
 
 
 def test_warning_client_uses_apikey_and_selects_site(config):
@@ -99,13 +72,6 @@ def test_no_key_makes_no_network_request(config):
 
 HOST = "data.hub.api.metoffice.gov.uk"
 ISSUED_PATH = "/nswws/v1.1/objects/issued/current"
-
-
-def feed_with(href: str) -> str:
-    return f'''<?xml version="1.0"?>
-<feed xmlns="http://www.w3.org/2005/Atom">
-  <link rel="related" href="{href}" />
-</feed>'''
 
 
 @pytest.fixture

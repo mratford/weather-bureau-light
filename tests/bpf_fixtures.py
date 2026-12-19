@@ -11,6 +11,8 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta, timezone
 
+import httpx
+
 PERCENTILES = ["5", "10", "25", "50", "75", "90", "95"]
 START = datetime(2026, 8, 15, 3, 0, tzinfo=timezone.utc)
 N_HOURS = 48
@@ -75,9 +77,9 @@ THRESHOLDS = [
 DETERMINISTIC = {"weatherCodePt01h", "weatherCodePt03h"}
 
 
-def _times(n: int = N_HOURS, step_hours: int = 1) -> list[str]:
+def _times(n: int = N_HOURS, step_hours: int = 1, start: datetime = START) -> list[str]:
     return [
-        (START + timedelta(hours=i * step_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (start + timedelta(hours=i * step_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
         for i in range(n)
     ]
 
@@ -166,8 +168,11 @@ def _coverage(param: str, unit: str, times: list[str]) -> dict:
     }
 
 
-def build_percentile_doc(parameter_names: list[str] | None = None, hours: int = N_HOURS) -> dict:
-    times = _times(hours)
+def build_percentile_doc(
+    parameter_names: list[str] | None = None, hours: int = N_HOURS, start: datetime = START
+) -> dict:
+    """Build a percentile document whose time axis begins at `start`."""
+    times = _times(hours, start=start)
     wanted = parameter_names or list(PERCENTILE_PARAMS)
     return {
         "type": "CoverageCollection",
@@ -179,8 +184,11 @@ def build_percentile_doc(parameter_names: list[str] | None = None, hours: int = 
     }
 
 
-def build_probability_doc(parameter_names: list[str] | None = None, hours: int = N_HOURS) -> dict:
-    times = _times(hours)
+def build_probability_doc(
+    parameter_names: list[str] | None = None, hours: int = N_HOURS, start: datetime = START
+) -> dict:
+    """Build a probability document whose time axis begins at `start`."""
+    times = _times(hours, start=start)
     axis = f"{PROBABILITY_PARAM}Values"
     # Probability decreases as the threshold rises, and values are 0-1 fractions.
     values = [
@@ -253,7 +261,7 @@ COLLECTIONS = {
     ]
 }
 
-    # postcodes.io response fixtures.
+# postcodes.io response fixtures.
 PLACES_RESPONSE = {
     "status": 200,
     "result": [
@@ -312,3 +320,21 @@ REVERSE_RESPONSE = {
         }
     ],
 }
+
+
+def geocoder_handler(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    if path.startswith("/postcodes/"):
+        wanted = POSTCODE_RESPONSE["result"]["postcode"].replace(" ", "").upper()
+        if path.rsplit("/", 1)[-1].upper() == wanted:
+            return httpx.Response(200, json=POSTCODE_RESPONSE)
+        return httpx.Response(404, json={"status": 404, "result": None})
+    if path == "/postcodes":  # Reverse geocoding.
+        return httpx.Response(200, json=REVERSE_RESPONSE)
+    if path == "/places":
+        query = (request.url.params.get("q") or "").lower()
+        matches = [
+            r for r in PLACES_RESPONSE["result"] if query in r["name_1"].lower()
+        ]
+        return httpx.Response(200, json={"status": 200, "result": matches})
+    return httpx.Response(404, json={"status": 404, "result": None})

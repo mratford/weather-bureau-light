@@ -15,11 +15,9 @@ from bpf_fixtures import (
     COLLECTIONS,
     INSTANCES,
     LOCATIONS,
-    PLACES_RESPONSE,
-    POSTCODE_RESPONSE,
-    REVERSE_RESPONSE,
     build_percentile_doc,
     build_probability_doc,
+    geocoder_handler,
 )
 
 TEST_NOW = datetime(2026, 8, 15, 17, 49, tzinfo=UK_TZ)
@@ -92,24 +90,6 @@ class FakeWarningsClient:
 
     def close(self) -> None:
         pass
-
-
-def geocoder_handler(request: httpx.Request) -> httpx.Response:
-    path = request.url.path
-    if path.startswith("/postcodes/"):
-        wanted = POSTCODE_RESPONSE["result"]["postcode"].replace(" ", "").upper()
-        if path.rsplit("/", 1)[-1].upper() == wanted:
-            return httpx.Response(200, json=POSTCODE_RESPONSE)
-        return httpx.Response(404, json={"status": 404, "result": None})
-    if path == "/postcodes":  # Reverse geocoding.
-        return httpx.Response(200, json=REVERSE_RESPONSE)
-    if path == "/places":
-        query = (request.url.params.get("q") or "").lower()
-        matches = [
-            r for r in PLACES_RESPONSE["result"] if query in r["name_1"].lower()
-        ]
-        return httpx.Response(200, json={"status": 200, "result": matches})
-    return httpx.Response(404, json={"status": 404, "result": None})
 
 
 @pytest.fixture
