@@ -149,6 +149,38 @@ def test_main_serves_with_waitress_and_not_the_development_server(launched, monk
     assert options == serve_options({"WBL_THREADS": "3"})
 
 
+def test_main_reads_the_log_level_from_dotenv(launched, monkeypatch, tmp_path):
+    from weather_bureau_light import config as config_module
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".env").write_text("WBL_LOG_LEVEL=DEBUG\n")
+    monkeypatch.setattr(config_module, "PROJECT_ROOT", root)
+    # load_dotenv writes to os.environ, so let monkeypatch put it back afterwards.
+    monkeypatch.setenv("WBL_LOG_LEVEL", "placeholder")
+    monkeypatch.delenv("WBL_LOG_LEVEL")
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    levels = []
+    monkeypatch.setattr("weather_bureau_light.configure_logging", levels.append)
+
+    main()
+    assert levels == ["DEBUG"]
+
+
+def test_a_real_log_level_beats_dotenv(launched, monkeypatch, tmp_path):
+    from weather_bureau_light import config as config_module
+
+    (tmp_path / ".env").write_text("WBL_LOG_LEVEL=DEBUG\n")
+    monkeypatch.setattr(config_module, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setenv("WBL_LOG_LEVEL", "WARNING")
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    levels = []
+    monkeypatch.setattr("weather_bureau_light.configure_logging", levels.append)
+
+    main()
+    assert levels == ["WARNING"]
+
+
 def test_main_ignores_debug_in_service_mode(launched):
     main()
     [(_, options)] = launched["serve"]

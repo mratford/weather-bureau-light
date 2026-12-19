@@ -64,6 +64,10 @@ def serve_options(env: Mapping[str, str]) -> dict[str, Any]:
 
 
 def main() -> None:
+    # The log level may come from .env, so load it before reading the level.
+    from .config import load_env
+
+    load_env()
     configure_logging(os.environ.get("WBL_LOG_LEVEL", "INFO"))
 
     from .app import create_app

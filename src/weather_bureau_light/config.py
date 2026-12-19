@@ -16,7 +16,13 @@ from .origins import Origin, OriginError, parse_origin, parse_trusted_origin
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-load_dotenv(PROJECT_ROOT / ".env")
+
+def load_env(path: Path | None = None) -> None:
+    """Load the project's .env into the environment without overriding real variables."""
+    load_dotenv(path or PROJECT_ROOT / ".env")
+
+
+load_env()
 
 # The Met Office publishes two live versions of this service. The guide describes
 # 2.0.0, while the sample client uses 1.0.0. A key may be subscribed to only one,

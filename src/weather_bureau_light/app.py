@@ -80,6 +80,10 @@ def create_app(config: Config | None = None, service: ForecastService | None = N
             abort(503, "No forecast sites available.")
         return redirect(url_for("forecast", site_id=site.id))
 
+    def link_name(place_name: str) -> str | None:
+        """Return the display name to pass to a forecast link, or None if it is too long."""
+        return place_name if len(place_name) <= app.config["WBL"].max_name_length else None
+
     @app.route("/search")
     def search():
         query = (request.args.get("q") or "").strip()
@@ -91,10 +95,9 @@ def create_app(config: Config | None = None, service: ForecastService | None = N
         if len(results) == 1:
             # Name the page with the place found rather than the text typed, which may be
             # longer than a display name is allowed to be.
-            place = results[0].place.name
-            name = place if len(place) <= app.config["WBL"].max_name_length else None
+            name = link_name(results[0].place.name)
             return redirect(url_for("forecast", site_id=results[0].site.id, name=name))
-        return render_template("search.html", query=query, results=results)
+        return render_template("search.html", query=query, results=results, link_name=link_name)
 
     @app.route("/forecast/<site_id>")
     def forecast(site_id: str):

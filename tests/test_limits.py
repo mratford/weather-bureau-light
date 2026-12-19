@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import replace
@@ -814,6 +815,56 @@ def test_a_single_result_with_an_over_long_place_name_redirects_without_a_name(m
     assert response.status_code == 302
     assert response.headers["Location"].endswith(f"/forecast/{SITE_ID}")
     assert stack.client.get("/search?q=Brent", follow_redirects=True).status_code == 200
+
+
+def several_places_geocoder(*rows):
+    def handler(request):
+        if request.url.path == "/places":
+            return httpx.Response(200, json={"status": 200, "result": list(rows)})
+        return geocoder_handler(request)
+
+    return handler
+
+
+def place_row(name, latitude=51.6214, longitude=0.3053):
+    row = {"county_unitary": "Essex", "local_type": "Town"}
+    if name is not None:
+        row["name_1"] = name
+    return {**row, "latitude": latitude, "longitude": longitude}
+
+
+def result_links(page) -> list[str]:
+    return re.findall(r'<a href="(/forecast/[^"]*)"', text(page))
+
+
+def test_result_links_omit_a_name_over_the_limit_and_keep_one_within_it(make_stack, config):
+    rows = (
+        place_row("Short"),
+        place_row("N" * 20, latitude=55.0, longitude=-7.3),
+    )
+    stack = make_stack(
+        config=replace(config, max_name_length=10), geocoder=several_places_geocoder(*rows)
+    )
+    page = stack.client.get("/search?q=any")
+    assert page.status_code == 200
+    links = result_links(page)
+    assert len(links) == 2
+    assert any(link.endswith("?name=Short") for link in links)
+    long_link = next(link for link in links if "name=" not in link)
+    assert stack.client.get(long_link).status_code == 200
+
+
+def test_a_result_without_a_name_falls_back_to_the_query_and_links_without_it(make_stack):
+    rows = (place_row(None), place_row("Other", latitude=55.0, longitude=-7.3))
+    stack = make_stack(geocoder=several_places_geocoder(*rows))
+    query = "q" * 90
+    page = stack.client.get(f"/search?q={query}")
+    assert page.status_code == 200
+    links = result_links(page)
+    assert len(links) == 2
+    nameless = next(link for link in links if query not in link and "name=Other" not in link)
+    assert "name=" not in nameless
+    assert stack.client.get(nameless).status_code == 200
 
 
 # --- Waiting for a leader -----------------------------------------------------------
