@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+import logging
+import os
+import threading
 import time
 
 import httpx
 import pytest
 
-from weather_bureau_light.config import BASE_URL_V1, BASE_URL_V2
+from weather_bureau_light.config import BASE_URL_V1, BASE_URL_V2, DEFAULT_TRUSTED_ORIGINS
 from weather_bureau_light.datahub import (
     AuthError,
     DataHubClient,
@@ -16,14 +20,14 @@ from weather_bureau_light.datahub import (
     DiskCache,
     _local,
 )
+from weather_bureau_light.origins import origin_set
+
+from http_recorder import Recorder
 
 
 def make_client(config, handler) -> DataHubClient:
     transport = httpx.MockTransport(handler)
-    http = httpx.Client(
-        transport=transport,
-        headers={"apikey": config.api_key, "accept": "application/json"},
-    )
+    http = httpx.Client(transport=transport, headers={"accept": "application/json"})
     return DataHubClient(config, client=http)
 
 
@@ -166,6 +170,70 @@ def test_disk_cache_survives_corrupt_file(tmp_path):
 
 def test_disk_cache_miss_returns_none(tmp_path):
     assert DiskCache(tmp_path).get("absent", ttl=999) is None
+
+
+def test_concurrent_writers_for_one_key_leave_a_valid_entry(tmp_path, monkeypatch):
+    cache = DiskCache(tmp_path)
+    writers = 8
+    # Hold every writer after its temp file is written so all of them are in flight
+    # before any of them replaces the entry.
+    barrier = threading.Barrier(writers, timeout=10)
+    real_fsync = os.fsync
+
+    def synchronised_fsync(fd: int) -> None:
+        real_fsync(fd)
+        barrier.wait()
+
+    monkeypatch.setattr("weather_bureau_light.datahub.os.fsync", synchronised_fsync)
+    errors: list[BaseException] = []
+
+    def write(n: int) -> None:
+        try:
+            cache.set("shared", {"writer": n})
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=write, args=(n,)) for n in range(writers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    files = list(tmp_path.iterdir())
+    assert [f.suffix for f in files] == [".json"]
+    envelope = json.loads(files[0].read_text())
+    assert set(envelope) == {"stored_at", "payload"}
+    assert envelope["payload"]["writer"] in range(writers)
+    assert cache.get("shared", ttl=999) == envelope["payload"]
+
+
+@pytest.mark.parametrize("failing_step", ["dumps", "fsync", "replace"])
+def test_failed_write_keeps_the_previous_entry(tmp_path, monkeypatch, failing_step):
+    cache = DiskCache(tmp_path)
+    cache.set("k", {"version": 1})
+    original = cache.get_entry("k", ttl=999)
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    target = {"dumps": "json.dumps", "fsync": "os.fsync", "replace": "os.replace"}[failing_step]
+    monkeypatch.setattr(f"weather_bureau_light.datahub.{target}", boom)
+    with pytest.raises(OSError, match="disk full"):
+        cache.set("k", {"version": 2})
+    monkeypatch.undo()
+
+    assert cache.get_entry("k", ttl=999) == original
+    assert [f.suffix for f in tmp_path.iterdir()] == [".json"]
+
+
+def test_temp_files_are_not_read_as_cache_entries(tmp_path):
+    cache = DiskCache(tmp_path)
+    path = cache._path("k")
+    envelope = {"stored_at": time.time(), "payload": {"a": 1}}
+    (tmp_path / f".{path.stem}.partial.tmp").write_text(json.dumps(envelope))
+    assert cache.get("k", ttl=999) is None
 
 
 def test_forecast_passes_parameter_name_filter(config):
@@ -344,7 +412,7 @@ def test_health_state_records_failure(config, monkeypatch):
     with pytest.raises(AuthError):
         client.fetch("/x")
     assert client.last_failure_at is not None
-    assert "403" in client.last_failure
+    assert client.last_failure == "auth"
 
 
 def test_health_state_records_failure_even_when_stale_data_rescues_the_page(config, monkeypatch):
@@ -361,3 +429,257 @@ def test_health_state_records_failure_even_when_stale_data_rescues_the_page(conf
     assert client.fetch("/x", ttl=0).stale is True
     assert client.last_failure_at is not None
     assert client.last_success_at < client.last_failure_at
+
+
+HOST = "data.hub.api.metoffice.gov.uk"
+
+
+@pytest.fixture
+def live_config(config):
+    """A config that points at the documented origin, as a real deployment does."""
+    return dataclasses.replace(
+        config, base_url=BASE_URL_V2, trusted_origins=DEFAULT_TRUSTED_ORIGINS
+    )
+
+
+def recorded_client(config, handler) -> tuple[DataHubClient, Recorder]:
+    recorder = Recorder(handler)
+    return DataHubClient(config, client=recorder.client()), recorder
+
+
+def test_default_client_keeps_the_key_out_of_its_default_headers_and_does_not_redirect(config):
+    client = DataHubClient(config)
+    assert "apikey" not in client._client.headers
+    assert client._client.follow_redirects is False
+
+
+@pytest.mark.parametrize("base", [BASE_URL_V2, BASE_URL_V1])
+def test_both_forecast_versions_send_the_key_only_to_the_provider_origin(live_config, base):
+    config = dataclasses.replace(live_config, base_url=base)
+    client, recorder = recorded_client(config, lambda r: httpx.Response(200, json={"collections": []}))
+    assert client.ensure_base_url() == base
+    assert recorder.urls == [f"{base}/collections"]
+    recorder.assert_keys_stay_on(DEFAULT_TRUSTED_ORIGINS)
+
+
+def test_fallback_from_v2_to_v1_keeps_the_key_on_the_provider_origin(live_config):
+    def handler(request):
+        if "mo-blended-prob-forecast-feature-svc" in str(request.url):
+            return httpx.Response(403)
+        return httpx.Response(200, json={"collections": []})
+
+    client, recorder = recorded_client(live_config, handler)
+    assert client.ensure_base_url() == BASE_URL_V1
+    assert recorder.urls == [f"{BASE_URL_V2}/collections", f"{BASE_URL_V1}/collections"]
+    recorder.assert_keys_stay_on(DEFAULT_TRUSTED_ORIGINS)
+
+
+def test_base_url_on_an_untrusted_origin_is_never_requested_and_the_fallback_works(live_config):
+    config = dataclasses.replace(live_config, base_url="https://evil.example/forecast/2.0.0")
+    client, recorder = recorded_client(config, lambda r: httpx.Response(200, json={"collections": []}))
+    assert client.ensure_base_url() == BASE_URL_V2
+    recorder.assert_never_requested("evil.example")
+    recorder.assert_keys_stay_on(DEFAULT_TRUSTED_ORIGINS)
+
+
+def test_listed_origin_receives_the_key(live_config):
+    config = dataclasses.replace(
+        live_config,
+        base_url="https://proxy.example:8443/forecast",
+        trusted_origins=DEFAULT_TRUSTED_ORIGINS | origin_set(["https://proxy.example:8443"]),
+    )
+    client, recorder = recorded_client(config, lambda r: httpx.Response(200, json={"collections": []}))
+    assert client.ensure_base_url() == "https://proxy.example:8443/forecast"
+    assert recorder.seen[0].has_key
+    assert recorder.seen[0].origin == ("https", "proxy.example", 8443)
+
+
+def test_same_origin_redirect_is_followed_with_the_key(live_config):
+    def handler(request):
+        if request.url.path.endswith("/collections"):
+            return httpx.Response(301, headers={"location": f"{BASE_URL_V2}/moved"})
+        return httpx.Response(200, json={"moved": True})
+
+    client, recorder = recorded_client(live_config, handler)
+    assert client.get("/collections") == {"moved": True}
+    assert [s.has_key for s in recorder.seen] == [True, True]
+    recorder.assert_keys_stay_on(DEFAULT_TRUSTED_ORIGINS)
+
+
+def test_redirect_to_another_origin_is_not_requested(live_config):
+    def handler(request):
+        return httpx.Response(302, headers={"location": "https://evil.example/collections"})
+
+    client, recorder = recorded_client(live_config, handler)
+    with pytest.raises(DataHubError, match="Refusing"):
+        client.get("/collections")
+    assert len(recorder.seen) == 1
+    recorder.assert_never_requested("evil.example")
+    recorder.assert_keys_stay_on(DEFAULT_TRUSTED_ORIGINS)
+
+
+def test_redirect_to_an_untrusted_origin_is_not_retried(live_config, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("a refused redirect was retried"))
+    client, recorder = recorded_client(
+        live_config, lambda r: httpx.Response(302, headers={"location": "http://evil.example/x"})
+    )
+    with pytest.raises(DataHubError):
+        client.get("/collections")
+    assert len(recorder.seen) == 1
+
+
+def test_redirect_loop_fails(live_config):
+    client, recorder = recorded_client(
+        live_config, lambda r: httpx.Response(302, headers={"location": r.url.path})
+    )
+    with pytest.raises(DataHubError, match="redirects"):
+        client.get("/collections")
+    assert len(recorder.seen) == 4
+    recorder.assert_keys_stay_on(DEFAULT_TRUSTED_ORIGINS)
+
+
+def test_refused_redirect_still_serves_the_stale_cache(live_config, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    client, recorder = recorded_client(live_config, lambda r: httpx.Response(200, json={"n": 1}))
+    client.get("/collections", ttl=60)
+
+    monkeypatch.setattr(time, "time", lambda: now + 3600)
+    client._client = Recorder(
+        lambda r: httpx.Response(302, headers={"location": "https://evil.example/x"})
+    ).client()
+    fetched = client.fetch("/collections", ttl=60)
+    assert fetched.stale
+    assert fetched.payload == {"n": 1}
+
+
+def test_no_authenticated_request_leaves_the_allowed_origin_across_a_session(live_config):
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/instances"):
+            return httpx.Response(200, json={"instances": [{"id": "blended"}]})
+        if path.endswith("/collections"):
+            return httpx.Response(302, headers={"location": f"https://{HOST}{path}/"})
+        if path.endswith("/collections/"):
+            return httpx.Response(200, json={"collections": []})
+        return httpx.Response(200, json={})
+
+    client, recorder = recorded_client(live_config, handler)
+    client.ensure_base_url()
+    client.instance("uk-spot-percentiles")
+    client.forecast("uk-spot-percentiles", "00350584", ["screenTemperature"])
+    assert len(recorder.seen) >= 4
+    assert all(s.has_key for s in recorder.seen)
+    recorder.assert_keys_stay_on(DEFAULT_TRUSTED_ORIGINS)
+
+
+def test_redirect_to_an_invalid_idna_host_fails_cleanly_and_serves_the_stale_cache(
+    live_config, monkeypatch
+):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    client, _ = recorded_client(live_config, lambda r: httpx.Response(200, json={"n": 1}))
+    client.get("/collections", ttl=60)
+
+    monkeypatch.setattr(time, "time", lambda: now + 3600)
+    recorder = Recorder(
+        lambda r: httpx.Response(302, headers={"location": "https://xn--data-hub.example/x"})
+    )
+    client._client = recorder.client()
+    fetched = client.fetch("/collections", ttl=60)
+    assert fetched.stale
+    assert fetched.payload == {"n": 1}
+    assert client.last_failure_at is not None
+    assert len(recorder.seen) == 1
+
+
+def test_redirect_to_an_invalid_idna_host_raises_a_datahub_error(live_config):
+    client, recorder = recorded_client(
+        live_config,
+        lambda r: httpx.Response(302, headers={"location": "https://xn--data-hub.example/x"}),
+    )
+    with pytest.raises(DataHubError, match="Refusing"):
+        client.get("/collections")
+    assert len(recorder.seen) == 1
+    assert client.last_failure_at is not None
+
+
+# --- Failure categories ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "handler, category, status",
+    [
+        (lambda r: httpx.Response(401), "auth", 401),
+        (lambda r: httpx.Response(403), "auth", 403),
+        (lambda r: httpx.Response(404), "not_found", 404),
+        (lambda r: httpx.Response(429), "rate_limited", 429),
+        (lambda r: httpx.Response(500, text="EXCEPTION-TEXT-MARKER"), "server_error", 500),
+        (lambda r: httpx.Response(418), "bad_response", 418),
+        (lambda r: httpx.Response(200, text="not json"), "bad_response", 200),
+    ],
+)
+def test_failures_carry_a_safe_category_and_status(config, monkeypatch, handler, category, status):
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    client = make_client(config, handler)
+    with pytest.raises(DataHubError) as raised:
+        client.get("/collections")
+    assert raised.value.category == category
+    assert raised.value.status == status
+    assert client.last_failure == category
+
+
+def test_an_unreachable_provider_is_a_network_failure(config, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("EXCEPTION-TEXT-MARKER", request=request)
+
+    with pytest.raises(DataHubError) as raised:
+        make_client(config, handler).get("/collections")
+    assert raised.value.category == "network"
+    assert raised.value.status is None
+
+
+def test_an_untrusted_origin_is_its_own_category(config):
+    config = dataclasses.replace(config, base_url="https://untrusted.example/v1")
+    client = make_client(config, lambda r: httpx.Response(200, json={}))
+    with pytest.raises(DataHubError) as raised:
+        client.get("/collections")
+    assert raised.value.category == "untrusted_origin"
+
+
+def test_cache_logs_name_an_entry_by_digest_not_by_key(config, caplog):
+    client = make_client(config, lambda r: httpx.Response(200, json={"ok": True}))
+    client.get("/collections/SECRET-PATH-MARKER", {"q": "SECRET-QUERY-MARKER"})
+    with caplog.at_level(logging.DEBUG, logger="weather_bureau_light.datahub"):
+        client.get("/collections/SECRET-PATH-MARKER", {"q": "SECRET-QUERY-MARKER"})
+        client.get("/collections/SECRET-PATH-MARKER", {"q": "SECRET-QUERY-MARKER"}, ttl=0)
+    assert "cache hit" in caplog.text
+    assert "SECRET" not in caplog.text
+    assert config.base_url not in caplog.text
+
+
+def test_base_url_log_names_the_version_not_the_url(config, caplog):
+    config = dataclasses.replace(config, base_url=BASE_URL_V2)
+    client = make_client(config, lambda r: httpx.Response(200, json={"collections": []}))
+    with caplog.at_level(logging.INFO, logger="weather_bureau_light.datahub"):
+        client.ensure_base_url()
+    assert "version v2" in caplog.text
+    assert "data.hub" not in caplog.text
+
+
+def test_serving_stale_logs_the_category_but_not_the_path(config, monkeypatch, caplog):
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    state = {"fail": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500) if state["fail"] else httpx.Response(200, json={"good": 1})
+
+    client = make_client(config, handler)
+    client.get("/collections/SECRET-LOCATION-MARKER/x")
+    state["fail"] = True
+    with caplog.at_level(logging.DEBUG, logger="weather_bureau_light"):
+        client.get("/collections/SECRET-LOCATION-MARKER/x", ttl=0)
+    assert "server_error" in caplog.text
+    assert "SECRET" not in caplog.text

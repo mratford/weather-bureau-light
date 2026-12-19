@@ -28,6 +28,7 @@ from weather_bureau_light.config import (  # noqa: E402
     Config,
     ConfigError,
 )
+from weather_bureau_light.origins import OriginError, get_trusted  # noqa: E402
 
 OUT_DIR = PROJECT_ROOT / "scratch" / "discovery"
 
@@ -39,11 +40,19 @@ def save(name: str, payload: object) -> Path:
     return path
 
 
-def get(client: httpx.Client, base: str, path: str, **params: str) -> object | None:
+def get(
+    client: httpx.Client, config: Config, base: str, path: str, **params: str
+) -> object | None:
     url = f"{base}{path}"
     try:
-        response = client.get(url, params=params or None)
-    except httpx.HTTPError as exc:
+        response = get_trusted(
+            client,
+            url,
+            config.trusted_origins,
+            headers={"apikey": config.api_key},
+            params=params,
+        )
+    except (httpx.HTTPError, OriginError) as exc:
         print(f"  ! {path}: {exc}")
         return None
     if response.status_code != 200:
@@ -53,11 +62,11 @@ def get(client: httpx.Client, base: str, path: str, **params: str) -> object | N
     return response.json()
 
 
-def pick_base_url(client: httpx.Client, configured: str) -> str | None:
+def pick_base_url(client: httpx.Client, config: Config) -> str | None:
     """Find a service version accepted by this key."""
-    for base in dict.fromkeys([configured, BASE_URL_V2, BASE_URL_V1]):
+    for base in dict.fromkeys([config.base_url, BASE_URL_V2, BASE_URL_V1]):
         print(f"Trying {base}")
-        if get(client, base, "/collections") is not None:
+        if get(client, config, base, "/collections") is not None:
             return base
     return None
 
@@ -98,18 +107,19 @@ def main() -> int:
         print(f"ERROR: {exc}")
         return 1
 
+    # The key is added per request by get(), once the destination has been checked.
     with httpx.Client(
-        headers={"apikey": config.api_key, "accept": "application/json"},
+        headers={"accept": "application/json"},
         timeout=30.0,
-        follow_redirects=True,
+        follow_redirects=False,
     ) as client:
-        base = pick_base_url(client, config.base_url)
+        base = pick_base_url(client, config)
         if base is None:
             print("\nERROR: no service version accepted this key.")
             return 1
         print(f"\nUsing {base}\n")
 
-        collections = get(client, base, "/collections")
+        collections = get(client, config, base, "/collections")
         save("collections", collections)
 
         ids = [
@@ -122,7 +132,7 @@ def main() -> int:
         for collection_id in ids:
             print(f"--- {collection_id} ---")
 
-            instances = get(client, base, f"/collections/{collection_id}/instances")
+            instances = get(client, config, base, f"/collections/{collection_id}/instances")
             if instances is not None:
                 save(f"instances_{collection_id}", instances)
 
@@ -148,7 +158,7 @@ def main() -> int:
             print(f"  instance: {instance}")
             prefix = f"/collections/{collection_id}/instances/{instance}"
 
-            locations = get(client, base, f"{prefix}/locations")
+            locations = get(client, config, base, f"{prefix}/locations")
             if locations is None:
                 print()
                 continue
@@ -165,7 +175,7 @@ def main() -> int:
             print(f"  nearest site to Brentwood: {site_id} {site.get('properties', {})}")
             save(f"site_{collection_id}", site)
 
-            data = get(client, base, f"{prefix}/locations/{site_id}")
+            data = get(client, config, base, f"{prefix}/locations/{site_id}")
             if data is not None:
                 save(f"forecast_{collection_id}", data)
                 summarise_parameters(data)

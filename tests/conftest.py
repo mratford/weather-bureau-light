@@ -15,11 +15,9 @@ from bpf_fixtures import (
     COLLECTIONS,
     INSTANCES,
     LOCATIONS,
-    PLACES_RESPONSE,
-    POSTCODE_RESPONSE,
-    REVERSE_RESPONSE,
     build_percentile_doc,
     build_probability_doc,
+    geocoder_handler,
 )
 
 TEST_NOW = datetime(2026, 8, 15, 17, 49, tzinfo=UK_TZ)
@@ -39,13 +37,13 @@ class FakeClient:
         self.last_failure_at: datetime | None = None
         self.last_failure: str | None = None
 
-    def serving_stale(self, age_hours: float, message: str = "HTTP 403") -> None:
+    def serving_stale(self, age_hours: float, category: str = "auth") -> None:
         """Simulate a failed fetch when a cached response exists."""
         now = datetime.now(UK_TZ)
         self.stale = True
         self.retrieved_at = now - timedelta(hours=age_hours)
         self.last_failure_at = now
-        self.last_failure = message
+        self.last_failure = category
         self.last_success_at = self.retrieved_at
 
     def ensure_base_url(self) -> str:
@@ -94,24 +92,6 @@ class FakeWarningsClient:
         pass
 
 
-def geocoder_handler(request: httpx.Request) -> httpx.Response:
-    path = request.url.path
-    if path.startswith("/postcodes/"):
-        wanted = POSTCODE_RESPONSE["result"]["postcode"].replace(" ", "").upper()
-        if path.rsplit("/", 1)[-1].upper() == wanted:
-            return httpx.Response(200, json=POSTCODE_RESPONSE)
-        return httpx.Response(404, json={"status": 404, "result": None})
-    if path == "/postcodes":  # Reverse geocoding.
-        return httpx.Response(200, json=REVERSE_RESPONSE)
-    if path == "/places":
-        query = (request.url.params.get("q") or "").lower()
-        matches = [
-            r for r in PLACES_RESPONSE["result"] if query in r["name_1"].lower()
-        ]
-        return httpx.Response(200, json={"status": 200, "result": matches})
-    return httpx.Response(404, json={"status": 404, "result": None})
-
-
 @pytest.fixture
 def fake_client() -> FakeClient:
     return FakeClient()
@@ -124,7 +104,8 @@ def fake_warnings() -> FakeWarningsClient:
 
 @pytest.fixture
 def config(tmp_path):
-    from weather_bureau_light.config import Config
+    from weather_bureau_light.config import DEFAULT_TRUSTED_ORIGINS, Config
+    from weather_bureau_light.origins import origin_set
 
     return Config(
         api_key="test-key",
@@ -133,6 +114,7 @@ def config(tmp_path):
         cache_ttl=900,
         site_catalogue_ttl=604800,
         default_site=None,
+        trusted_origins=DEFAULT_TRUSTED_ORIGINS | origin_set(["https://example.invalid"]),
     )
 
 
@@ -155,6 +137,21 @@ def service(config, fake_client, fake_warnings, geocoder):
     return ForecastService(
         config, client=fake_client, geocoder=geocoder, warnings_client=fake_warnings
     )
+
+
+@pytest.fixture
+def make_stack(config, monkeypatch):
+    """Build an app over a real DataHubClient and Geocoder with mock transports."""
+    from weather_bureau_light import model
+
+    from real_stack import build_stack, provider_ok
+
+    monkeypatch.setattr(model, "_now", lambda tz: TEST_NOW.astimezone(tz))
+
+    def make(provider=provider_ok, geocoder=geocoder_handler, config=config, gate=None):
+        return build_stack(config, provider, geocoder, gate)
+
+    return make
 
 
 @pytest.fixture

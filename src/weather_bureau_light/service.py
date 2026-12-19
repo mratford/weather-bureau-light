@@ -16,6 +16,8 @@ from .config import (
 )
 from .datahub import DataHubClient, DataHubError, DiskCache
 from .geocode import Geocoder, Place
+from .limits import ProviderGate, Throttled
+from .logs import describe
 from .parameters import PERCENTILE_FIELDS, PROBABILITY_FIELDS
 from .sites import Site, SiteCatalogue, haversine_km
 from .warnings import Warning, WarningsClient, WarningsError
@@ -39,13 +41,17 @@ class ForecastService:
         client: DataHubClient | None = None,
         geocoder: Geocoder | None = None,
         warnings_client: WarningsClient | None = None,
+        gate: ProviderGate | None = None,
     ) -> None:
         self.config = config
-        self.client = client or DataHubClient(config)
-        self.geocoder = geocoder or Geocoder(DiskCache(config.cache_dir))
+        # One gate is shared by every client this service creates, so the limits cover
+        # all provider work together.
+        self.gate = gate or ProviderGate.from_config(config)
+        self.client = client or DataHubClient(config, gate=self.gate)
+        self.geocoder = geocoder or Geocoder(DiskCache(config.cache_dir), gate=self.gate)
         # Test and offline clients should not make unexpected live warning requests.
         self.warnings_client = warnings_client or (
-            WarningsClient(config) if client is None else None
+            WarningsClient(config, gate=self.gate) if client is None else None
         )
         self._catalogue: SiteCatalogue | None = None
         self._resolutions: dict[str, parameters.Resolution] = {}
@@ -65,7 +71,7 @@ class ForecastService:
         except WarningsError as exc:
             # A warning outage should not prevent the forecast page from loading.
             # Returning no warnings is safer than displaying an outdated warning.
-            log.warning("weather warnings unavailable: %s", exc)
+            log.warning("weather warnings unavailable: %s", describe(exc))
             return []
 
     @property
@@ -96,14 +102,20 @@ class ForecastService:
         if configured:
             site = self.catalogue.get(configured)
             if site is None:
-                hits = self.search(configured, limit=1)
+                try:
+                    hits = self.search(configured, limit=1)
+                except Throttled as exc:
+                    # Searching is a nicety here; use the fallback rather than refuse
+                    # the home page. The configured value is not logged.
+                    log.warning("WBL_DEFAULT_SITE search skipped: %s", describe(exc))
+                    hits = []
                 if hits:
                     site = hits[0].site
-                    log.info("default site %r resolved to %s", configured, site.display_name)
+                    log.info("WBL_DEFAULT_SITE resolved by search")
             if site is not None:
                 return self.name_site(site)
             # Explain an invalid location instead of silently using the default.
-            log.warning("WBL_DEFAULT_SITE=%r matched no site, falling back", configured)
+            log.warning("WBL_DEFAULT_SITE matched no site, falling back")
         nearest = self.catalogue.nearest(DEFAULT_LATITUDE, DEFAULT_LONGITUDE)
         return None if nearest is None else self.name_site(nearest)
 
@@ -173,9 +185,11 @@ class ForecastService:
                 PROBABILITIES_COLLECTION, site, PROBABILITY_FIELDS
             )
             fetches.append(probability_fetch)
-        except (DataHubError, covjson.CovJsonError) as exc:
+        except (DataHubError, Throttled, covjson.CovJsonError) as exc:
             # The forecast page can still be used without the precipitation row.
-            log.warning("probabilities unavailable, precipitation row will be blank: %s", exc)
+            log.warning(
+                "probabilities unavailable, precipitation row will be blank: %s", describe(exc)
+            )
 
         # Use the older retrieval time so the page is not fresher than either collection.
         return model.build(

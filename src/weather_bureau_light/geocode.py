@@ -14,6 +14,8 @@ import httpx
 
 from .config import POSTCODES_IO
 from .datahub import DiskCache
+from .limits import ProviderGate, Throttled
+from .logs import describe
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +36,10 @@ class Place:
         return f"{self.name} ({self.region})" if self.region else self.name
 
 
+class _Unavailable(Exception):
+    """The geocoder gave no usable answer. Waiting callers share this rather than retry."""
+
+
 class Geocoder:
     def __init__(
         self,
@@ -41,8 +47,10 @@ class Geocoder:
         client: httpx.Client | None = None,
         base_url: str = POSTCODES_IO,
         ttl: int = 30 * 24 * 3600,
+        gate: ProviderGate | None = None,
     ) -> None:
         self.cache = cache
+        self.gate = gate or ProviderGate()
         self.base_url = base_url.rstrip("/")
         self.ttl = ttl
         self._client = client or httpx.Client(timeout=15.0, follow_redirects=True)
@@ -51,24 +59,41 @@ class Geocoder:
         self._client.close()
 
     def _get(self, path: str, params: dict[str, str]) -> dict | None:
+        """Return the geocoder's document, or None if it could not be fetched.
+
+        Raises Throttled when a search is not allowed to go upstream right now.
+        """
         key = f"geocode:{self.base_url}{path}?{sorted(params.items())}"
         cached = self.cache.get(key, self.ttl)
         if cached is not None:
             return cached
         try:
-            response = self._client.get(f"{self.base_url}{path}", params=params)
-        except httpx.HTTPError as exc:
-            log.warning("geocoder unreachable: %s", exc)
+            return self.gate.coalesce(
+                key, lambda: self.cache.get(key, self.ttl), lambda: self._fetch(key, path, params)
+            )
+        except _Unavailable:
             return None
-        if response.status_code == 404:
-            self.cache.set(key, {"result": None})
-            return {"result": None}
-        if response.status_code != 200:
-            log.warning("geocoder returned HTTP %s", response.status_code)
-            return None
-        payload = response.json()
-        self.cache.set(key, payload)
-        return payload
+
+    def _fetch(self, key: str, path: str, params: dict[str, str]) -> dict:
+        with self.gate.upstream(self.gate.search):
+            try:
+                response = self._client.get(f"{self.base_url}{path}", params=params)
+            except httpx.HTTPError as exc:
+                log.warning("geocoder unreachable: %s", describe(exc))
+                raise _Unavailable from exc
+            if response.status_code == 404:
+                payload: dict = {"result": None}
+            elif response.status_code != 200:
+                log.warning("geocoder returned HTTP %s", response.status_code)
+                raise _Unavailable
+            else:
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    log.warning("geocoder returned invalid JSON: %s", describe(exc))
+                    raise _Unavailable from exc
+            self.cache.set(key, payload)
+            return payload
 
     def _postcode(self, query: str) -> list[Place]:
         payload = self._get(f"/postcodes/{query.replace(' ', '').upper()}", {})
@@ -107,12 +132,23 @@ class Geocoder:
     def reverse(self, latitude: float, longitude: float) -> Place | None:
         """Return a name for a set of coordinates.
 
-        BPF sites carry no name, so the page uses the nearest postcode district.
+        BPF sites carry no name, so the page uses the nearest postcode district. The
+        name is a nicety, so when searches are throttled this returns None and the page
+        shows the unnamed site.
         """
-        payload = self._get(
-            "/postcodes",
-            {"lat": f"{latitude:.4f}", "lon": f"{longitude:.4f}", "limit": "1", "radius": "20000"},
-        )
+        try:
+            payload = self._get(
+                "/postcodes",
+                {
+                    "lat": f"{latitude:.4f}",
+                    "lon": f"{longitude:.4f}",
+                    "limit": "1",
+                    "radius": "20000",
+                },
+            )
+        except Throttled as exc:
+            log.warning("site name unavailable: %s", describe(exc))
+            return None
         results = (payload or {}).get("result") or []
         if not results:
             return None
