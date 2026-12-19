@@ -39,13 +39,13 @@ class FakeClient:
         self.last_failure_at: datetime | None = None
         self.last_failure: str | None = None
 
-    def serving_stale(self, age_hours: float, message: str = "HTTP 403") -> None:
+    def serving_stale(self, age_hours: float, category: str = "auth") -> None:
         """Simulate a failed fetch when a cached response exists."""
         now = datetime.now(UK_TZ)
         self.stale = True
         self.retrieved_at = now - timedelta(hours=age_hours)
         self.last_failure_at = now
-        self.last_failure = message
+        self.last_failure = category
         self.last_success_at = self.retrieved_at
 
     def ensure_base_url(self) -> str:
@@ -157,6 +157,21 @@ def service(config, fake_client, fake_warnings, geocoder):
     return ForecastService(
         config, client=fake_client, geocoder=geocoder, warnings_client=fake_warnings
     )
+
+
+@pytest.fixture
+def make_stack(config, monkeypatch):
+    """Build an app over a real DataHubClient and Geocoder with mock transports."""
+    from weather_bureau_light import model
+
+    from real_stack import build_stack, provider_ok
+
+    monkeypatch.setattr(model, "_now", lambda tz: TEST_NOW.astimezone(tz))
+
+    def make(provider=provider_ok, geocoder=geocoder_handler, config=config):
+        return build_stack(config, provider, geocoder)
+
+    return make
 
 
 @pytest.fixture

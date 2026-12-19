@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 import os
+
+from .logs import configure_logging
 
 
 def main() -> None:
-    logging.basicConfig(
-        level=os.environ.get("WBL_LOG_LEVEL", "INFO"),
-        format="%(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging(os.environ.get("WBL_LOG_LEVEL", "INFO"))
 
     from .app import create_app
     from .config import ConfigError

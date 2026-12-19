@@ -296,3 +296,47 @@ def test_point_in_multipolygon_respects_holes():
     }
     assert _point_in_geometry(2, 2, geometry)
     assert not _point_in_geometry(5, 5, geometry)
+
+
+@pytest.mark.parametrize(
+    "response, category, status",
+    [
+        (httpx.Response(401, text="EXCEPTION-TEXT-MARKER"), "auth", 401),
+        (httpx.Response(429), "rate_limited", 429),
+        (httpx.Response(503, text="EXCEPTION-TEXT-MARKER"), "server_error", 503),
+        (httpx.Response(418), "bad_response", 418),
+    ],
+)
+def test_warning_failures_carry_a_safe_category_and_status(
+    live_config, response, category, status
+):
+    client = WarningsClient(live_config, Recorder(lambda r: response).client())
+    with pytest.raises(WarningsError) as raised:
+        client.for_site(51.62, 0.3088)
+    assert raised.value.category == category
+    assert raised.value.status == status
+
+
+def test_unreachable_warnings_service_is_a_network_failure(live_config):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("EXCEPTION-TEXT-MARKER", request=request)
+
+    client = WarningsClient(live_config, Recorder(handler).client())
+    with pytest.raises(WarningsError) as raised:
+        client.for_site(51.62, 0.3088)
+    assert raised.value.category == "network"
+
+
+def test_warning_outage_logs_the_category_not_the_message(live_config, fake_client, caplog):
+    import logging
+
+    recorder = Recorder(lambda r: httpx.Response(403, text="EXCEPTION-TEXT-MARKER"))
+    service = ForecastService(
+        live_config, client=fake_client, warnings_client=WarningsClient(live_config, recorder.client())
+    )
+    site = Site(id="1", latitude=51.62, longitude=0.3088, name="x")
+    with caplog.at_level(logging.DEBUG, logger="weather_bureau_light"):
+        assert service.warnings(site) == []
+    assert "category=auth status=403" in caplog.text
+    assert "MARKER" not in caplog.text
+    assert "nswws" not in caplog.text.lower()

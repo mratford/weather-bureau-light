@@ -18,7 +18,19 @@ ATOM = "{http://www.w3.org/2005/Atom}"
 
 
 class WarningsError(RuntimeError):
-    """Raised when the warnings service returns an invalid response."""
+    """Raised when the warnings service returns an invalid response.
+
+    The message is for developers and is never logged. The category (auth,
+    rate_limited, server_error, network, untrusted_origin or bad_response) and status
+    are safe to log.
+    """
+
+    def __init__(
+        self, message: str, category: str = "bad_response", status: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -153,15 +165,27 @@ class WarningsClient:
                 headers={"apikey": self.config.nswws_api_key, "accept": accept},
             )
         except OriginError as exc:
-            raise WarningsError(f"Refusing to send the NSWWS key: {exc}") from exc
+            raise WarningsError(
+                f"Refusing to send the NSWWS key: {exc}", category="untrusted_origin"
+            ) from exc
         except httpx.HTTPError as exc:
-            raise WarningsError(f"NSWWS request failed: {exc}") from exc
+            raise WarningsError(f"NSWWS request failed: {exc}", category="network") from exc
         if response.status_code in (401, 403):
-            raise WarningsError(f"NSWWS authentication failed (HTTP {response.status_code})")
+            raise WarningsError(
+                f"NSWWS authentication failed (HTTP {response.status_code})",
+                category="auth",
+                status=response.status_code,
+            )
         if response.status_code == 429:
-            raise WarningsError("NSWWS rate limit reached (HTTP 429)")
+            raise WarningsError(
+                "NSWWS rate limit reached (HTTP 429)", category="rate_limited", status=429
+            )
         if response.status_code != 200:
-            raise WarningsError(f"NSWWS returned HTTP {response.status_code}")
+            raise WarningsError(
+                f"NSWWS returned HTTP {response.status_code}",
+                category="server_error" if response.status_code >= 500 else "bad_response",
+                status=response.status_code,
+            )
         payload = response.text
         self.cache.set(key, payload)
         return payload
@@ -182,7 +206,9 @@ class WarningsClient:
                     try:
                         return str(check_url(href, self.config.trusted_origins, base=feed_url))
                     except OriginError as exc:
-                        raise WarningsError(f"NSWWS related link rejected: {exc}") from exc
+                        raise WarningsError(
+                            f"NSWWS related link rejected: {exc}", category="untrusted_origin"
+                        ) from exc
         return None
 
     def for_site(self, latitude: float, longitude: float) -> list[Warning]:

@@ -14,6 +14,7 @@ import httpx
 
 from .config import POSTCODES_IO
 from .datahub import DiskCache
+from .logs import describe
 
 log = logging.getLogger(__name__)
 
@@ -58,7 +59,7 @@ class Geocoder:
         try:
             response = self._client.get(f"{self.base_url}{path}", params=params)
         except httpx.HTTPError as exc:
-            log.warning("geocoder unreachable: %s", exc)
+            log.warning("geocoder unreachable: %s", describe(exc))
             return None
         if response.status_code == 404:
             self.cache.set(key, {"result": None})

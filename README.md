@@ -134,13 +134,34 @@ it forecasts for.
 ### When something goes wrong
 
 The page shows cached data rather than erroring if data could not be fetched for
-whatever reason. A message will show describing the error.
+whatever reason, with a banner saying that the live update failed.
 
-You can also use the `/healthz` endpoint, which returns `200`
-while the API is answering and `503` once a fetch has failed, e.g
+Errors shown in the browser are deliberately plain. Details such as the failure
+category and HTTP status are written to the log, which leaves out searches, postcodes,
+configured locations, headers, full URLs and keys. See [Monitoring](#monitoring) to check
+on an unattended instance.
+
+### Monitoring
+
+`/healthz` returns a small JSON body and an HTTP status you can poll, e.g.
 ```sh
 curl -sf http://127.0.0.1:5000/healthz || echo "forecast data is going stale"
 ```
+```json
+{"status": "ok", "last_success": "2026-08-15T17:49:00+01:00", "last_failure": null}
+```
+
+It reports the outcome of recent provider requests and does not itself contact the
+provider, load the site catalogue or write to disk, so polling it costs no API calls.
+Because of that:
+
+- `200` (`"status": "ok"`) means no provider request has failed since the last success.
+  Straight after a start, or after a long idle period, it does not prove the provider
+  is reachable: nothing has been tried yet.
+- `503` (`"status": "degraded"`) means the most recent provider request failed. The page
+  may still be showing stale cached data, which it labels as such.
+- It returns to `200` after the next successful provider request, which happens when a
+  page needs fresh data. `last_success` and `last_failure` give the times, or `null`.
 
 ## Development notes
 

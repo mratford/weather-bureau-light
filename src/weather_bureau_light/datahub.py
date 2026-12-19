@@ -21,17 +21,41 @@ from typing import Any
 import httpx
 
 from .config import BASE_URL_V1, BASE_URL_V2, DEFAULT_INSTANCE, UK_TZ, Config
+from .logs import describe
 from .origins import OriginError, get_trusted
 
 log = logging.getLogger(__name__)
 
 
 class DataHubError(RuntimeError):
-    """Raised when an API request fails."""
+    """Raised when an API request fails.
+
+    The message is for developers and may name URLs or quote the provider, so it is
+    never logged or shown to users. The category and status are safe to do both: the
+    category is one of auth, not_found, rate_limited, server_error, network,
+    untrusted_origin, bad_response or error.
+    """
+
+    def __init__(self, message: str, category: str = "error", status: int | None = None) -> None:
+        super().__init__(message)
+        self.category = category
+        self.status = status
 
 
 class AuthError(DataHubError):
     """Raised when the key is rejected or lacks the required subscription."""
+
+    def __init__(self, message: str, status: int | None = None, category: str = "auth") -> None:
+        super().__init__(message, category=category, status=status)
+
+
+def _version_label(base_url: str) -> str:
+    """Name a base URL by service version, which is safe to log where the URL is not."""
+    if base_url == BASE_URL_V2:
+        return "v2"
+    if base_url == BASE_URL_V1:
+        return "v1"
+    return "custom"
 
 
 def _local(stamp: float) -> datetime:
@@ -64,9 +88,12 @@ class DiskCache:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
 
+    @staticmethod
+    def _digest(key: str) -> str:
+        return hashlib.sha256(key.encode()).hexdigest()
+
     def _path(self, key: str) -> Path:
-        digest = hashlib.sha256(key.encode()).hexdigest()[:32]
-        return self.directory / f"{digest}.json"
+        return self.directory / f"{self._digest(key)[:32]}.json"
 
     def get(
         self, key: str, ttl: int, hour_aligned: bool = False, floor: int = 300
@@ -89,6 +116,8 @@ class DiskCache:
             return None  # Older cache format; treat it as a miss.
 
         stored_at = envelope["stored_at"]
+        # Keys contain URLs and search terms, so the logs identify an entry by digest.
+        entry_id = self._digest(key)[:8]
         now = time.time()
         age = now - stored_at
 
@@ -99,13 +128,13 @@ class DiskCache:
             # Keep a small minimum age so a fetch just before the boundary is not
             # immediately replaced.
             if crossed_hour and age >= floor:
-                log.debug("cache crossed the hour boundary (%.0fs old): %s", age, key)
+                log.debug("cache %s crossed the hour boundary (%.0fs old)", entry_id, age)
                 return None
         elif age > ttl:
-            log.debug("cache stale (%.0fs > %ds): %s", age, ttl, key)
+            log.debug("cache %s stale (%.0fs > %ds)", entry_id, age, ttl)
             return None
 
-        log.info("cache hit (%.0fs old): %s", age, key)
+        log.info("cache hit %s (%.0fs old)", entry_id, age)
         return CacheEntry(payload=envelope["payload"], stored_at=stored_at)
 
     def set(self, key: str, value: Any) -> None:
@@ -146,6 +175,7 @@ class DataHubClient:
         # These values let /healthz report API status without making another request.
         self.last_success_at: datetime | None = None
         self.last_failure_at: datetime | None = None
+        # The category of the last failure, never its message.
         self.last_failure: str | None = None
 
     def close(self) -> None:
@@ -159,7 +189,8 @@ class DataHubClient:
 
     def _request(self, path: str, params: dict[str, str] | None) -> Any:
         url = f"{self.base_url}{path}"
-        last_error: Exception | None = None
+        # What the last retryable failure was, for the error raised after the final attempt.
+        last_category, last_status = "error", None
 
         for attempt in range(3):
             try:
@@ -171,34 +202,53 @@ class DataHubClient:
                     params=params,
                 )
             except OriginError as exc:
-                raise DataHubError(f"Refusing to send the API key: {exc}") from exc
+                raise DataHubError(
+                    f"Refusing to send the API key: {exc}", category="untrusted_origin"
+                ) from exc
             except httpx.HTTPError as exc:
-                last_error = exc
-                log.warning("request failed (attempt %d): %s", attempt + 1, exc)
+                last_category, last_status = "network", None
+                log.warning("request failed (attempt %d): %s", attempt + 1, describe(exc))
                 time.sleep(2**attempt)
                 continue
 
-            if response.status_code == 200:
-                return response.json()
-            if response.status_code in (401, 403):
+            status = response.status_code
+            if status == 200:
+                try:
+                    return response.json()
+                except ValueError as exc:
+                    raise DataHubError(
+                        "Response was not valid JSON", category="bad_response", status=status
+                    ) from exc
+            if status in (401, 403):
                 raise AuthError(
-                    f"HTTP {response.status_code} from {url}. Check METOFFICE_API_KEY is "
-                    "correct and subscribed to the Blended Probabilistic Forecast product."
+                    f"HTTP {status} from {url}. Check METOFFICE_API_KEY is "
+                    "correct and subscribed to the Blended Probabilistic Forecast product.",
+                    status=status,
                 )
-            if response.status_code == 404:
-                raise DataHubError(f"Not found: {url}")
-            if response.status_code == 429:
+            if status == 404:
+                raise DataHubError(f"Not found: {url}", category="not_found", status=status)
+            if status == 429:
                 raise DataHubError(
                     "Rate limit reached (HTTP 429). The free tier has a daily call cap; "
-                    "cached data will still render."
+                    "cached data will still render.",
+                    category="rate_limited",
+                    status=status,
                 )
-            if 500 <= response.status_code < 600:
-                last_error = DataHubError(f"HTTP {response.status_code}")
+            if 500 <= status < 600:
+                last_category, last_status = "server_error", status
                 time.sleep(2**attempt)
                 continue
-            raise DataHubError(f"HTTP {response.status_code} from {url}: {response.text[:200]}")
+            raise DataHubError(
+                f"HTTP {status} from {url}: {response.text[:200]}",
+                category="bad_response",
+                status=status,
+            )
 
-        raise DataHubError(f"Request to {url} failed after 3 attempts: {last_error}")
+        raise DataHubError(
+            f"Request to {url} failed after 3 attempts ({last_category})",
+            category=last_category,
+            status=last_status,
+        )
 
     def get(
         self,
@@ -228,12 +278,12 @@ class DataHubClient:
             payload = self._request(path, params)
         except DataHubError as exc:
             self.last_failure_at = _local(time.time())
-            self.last_failure = str(exc)
+            self.last_failure = exc.category
             # A stale forecast is still useful during an outage, provided the page
             # identifies it as stale.
             stale = self.cache.get_entry(cache_key, ttl=10**9)
             if stale is not None:
-                log.warning("serving stale cache for %s", path)
+                log.warning("serving stale cache after a %s failure", exc.category)
                 return Fetched(stale.payload, retrieved_at=_local(stale.stored_at), stale=True)
             raise
 
@@ -251,16 +301,23 @@ class DataHubClient:
             return self.base_url
         candidates = list(dict.fromkeys([self.config.base_url, BASE_URL_V2, BASE_URL_V1]))
         errors = []
+        last: DataHubError | None = None
         for base in candidates:
             self.base_url = base
             try:
                 self.get("/collections", ttl=self.config.site_catalogue_ttl)
                 self._base_url_checked = True
-                log.info("using base URL %s", base)
+                log.info("using base URL version %s", _version_label(base))
                 return base
             except DataHubError as exc:
+                last = exc
                 errors.append(f"{base}: {exc}")
-        raise AuthError("No API version accepted this key.\n" + "\n".join(errors))
+        # Report why the last version failed, which may be an outage rather than the key.
+        raise AuthError(
+            "No API version accepted this key.\n" + "\n".join(errors),
+            status=last.status if last else None,
+            category=last.category if last else "auth",
+        )
 
     def collections(self) -> dict[str, Any]:
         return self.get("/collections", ttl=self.config.site_catalogue_ttl)

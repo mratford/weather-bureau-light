@@ -16,6 +16,7 @@ from .config import (
 )
 from .datahub import DataHubClient, DataHubError, DiskCache
 from .geocode import Geocoder, Place
+from .logs import describe
 from .parameters import PERCENTILE_FIELDS, PROBABILITY_FIELDS
 from .sites import Site, SiteCatalogue, haversine_km
 from .warnings import Warning, WarningsClient, WarningsError
@@ -65,7 +66,7 @@ class ForecastService:
         except WarningsError as exc:
             # A warning outage should not prevent the forecast page from loading.
             # Returning no warnings is safer than displaying an outdated warning.
-            log.warning("weather warnings unavailable: %s", exc)
+            log.warning("weather warnings unavailable: %s", describe(exc))
             return []
 
     @property
@@ -99,11 +100,11 @@ class ForecastService:
                 hits = self.search(configured, limit=1)
                 if hits:
                     site = hits[0].site
-                    log.info("default site %r resolved to %s", configured, site.display_name)
+                    log.info("WBL_DEFAULT_SITE resolved by search")
             if site is not None:
                 return self.name_site(site)
             # Explain an invalid location instead of silently using the default.
-            log.warning("WBL_DEFAULT_SITE=%r matched no site, falling back", configured)
+            log.warning("WBL_DEFAULT_SITE matched no site, falling back")
         nearest = self.catalogue.nearest(DEFAULT_LATITUDE, DEFAULT_LONGITUDE)
         return None if nearest is None else self.name_site(nearest)
 
@@ -175,7 +176,9 @@ class ForecastService:
             fetches.append(probability_fetch)
         except (DataHubError, covjson.CovJsonError) as exc:
             # The forecast page can still be used without the precipitation row.
-            log.warning("probabilities unavailable, precipitation row will be blank: %s", exc)
+            log.warning(
+                "probabilities unavailable, precipitation row will be blank: %s", describe(exc)
+            )
 
         # Use the older retrieval time so the page is not fresher than either collection.
         return model.build(

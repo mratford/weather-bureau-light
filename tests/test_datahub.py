@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 import threading
 import time
@@ -411,7 +412,7 @@ def test_health_state_records_failure(config, monkeypatch):
     with pytest.raises(AuthError):
         client.fetch("/x")
     assert client.last_failure_at is not None
-    assert "403" in client.last_failure
+    assert client.last_failure == "auth"
 
 
 def test_health_state_records_failure_even_when_stale_data_rescues_the_page(config, monkeypatch):
@@ -601,3 +602,84 @@ def test_redirect_to_an_invalid_idna_host_raises_a_datahub_error(live_config):
         client.get("/collections")
     assert len(recorder.seen) == 1
     assert client.last_failure_at is not None
+
+
+# --- Failure categories ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "handler, category, status",
+    [
+        (lambda r: httpx.Response(401), "auth", 401),
+        (lambda r: httpx.Response(403), "auth", 403),
+        (lambda r: httpx.Response(404), "not_found", 404),
+        (lambda r: httpx.Response(429), "rate_limited", 429),
+        (lambda r: httpx.Response(500, text="EXCEPTION-TEXT-MARKER"), "server_error", 500),
+        (lambda r: httpx.Response(418), "bad_response", 418),
+        (lambda r: httpx.Response(200, text="not json"), "bad_response", 200),
+    ],
+)
+def test_failures_carry_a_safe_category_and_status(config, monkeypatch, handler, category, status):
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    client = make_client(config, handler)
+    with pytest.raises(DataHubError) as raised:
+        client.get("/collections")
+    assert raised.value.category == category
+    assert raised.value.status == status
+    assert client.last_failure == category
+
+
+def test_an_unreachable_provider_is_a_network_failure(config, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("EXCEPTION-TEXT-MARKER", request=request)
+
+    with pytest.raises(DataHubError) as raised:
+        make_client(config, handler).get("/collections")
+    assert raised.value.category == "network"
+    assert raised.value.status is None
+
+
+def test_an_untrusted_origin_is_its_own_category(config):
+    config = dataclasses.replace(config, base_url="https://untrusted.example/v1")
+    client = make_client(config, lambda r: httpx.Response(200, json={}))
+    with pytest.raises(DataHubError) as raised:
+        client.get("/collections")
+    assert raised.value.category == "untrusted_origin"
+
+
+def test_cache_logs_name_an_entry_by_digest_not_by_key(config, caplog):
+    client = make_client(config, lambda r: httpx.Response(200, json={"ok": True}))
+    client.get("/collections/SECRET-PATH-MARKER", {"q": "SECRET-QUERY-MARKER"})
+    with caplog.at_level(logging.DEBUG, logger="weather_bureau_light.datahub"):
+        client.get("/collections/SECRET-PATH-MARKER", {"q": "SECRET-QUERY-MARKER"})
+        client.get("/collections/SECRET-PATH-MARKER", {"q": "SECRET-QUERY-MARKER"}, ttl=0)
+    assert "cache hit" in caplog.text
+    assert "SECRET" not in caplog.text
+    assert config.base_url not in caplog.text
+
+
+def test_base_url_log_names_the_version_not_the_url(config, caplog):
+    config = dataclasses.replace(config, base_url=BASE_URL_V2)
+    client = make_client(config, lambda r: httpx.Response(200, json={"collections": []}))
+    with caplog.at_level(logging.INFO, logger="weather_bureau_light.datahub"):
+        client.ensure_base_url()
+    assert "version v2" in caplog.text
+    assert "data.hub" not in caplog.text
+
+
+def test_serving_stale_logs_the_category_but_not_the_path(config, monkeypatch, caplog):
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    state = {"fail": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500) if state["fail"] else httpx.Response(200, json={"good": 1})
+
+    client = make_client(config, handler)
+    client.get("/collections/SECRET-LOCATION-MARKER/x")
+    state["fail"] = True
+    with caplog.at_level(logging.DEBUG, logger="weather_bureau_light"):
+        client.get("/collections/SECRET-LOCATION-MARKER/x", ttl=0)
+    assert "server_error" in caplog.text
+    assert "SECRET" not in caplog.text
