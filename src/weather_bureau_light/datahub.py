@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -110,10 +112,21 @@ class DiskCache:
         path = self._path(key)
         # Store the write time in the file so copying or restoring it does not change it.
         envelope = {"stored_at": time.time(), "payload": value}
-        # Replace the cache atomically so an interrupted write cannot leave bad JSON.
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(envelope))
-        tmp.replace(path)
+        # Each writer uses its own temporary file in the destination directory, so
+        # concurrent writers never share a file and the final replace is atomic. The
+        # ".tmp" suffix keeps it from ever matching a cache entry (".json").
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self.directory, prefix=f".{path.stem}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(json.dumps(envelope))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
 
 
 class DataHubClient:

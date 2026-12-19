@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+import os
+import threading
 import time
 
 import httpx
@@ -166,6 +169,70 @@ def test_disk_cache_survives_corrupt_file(tmp_path):
 
 def test_disk_cache_miss_returns_none(tmp_path):
     assert DiskCache(tmp_path).get("absent", ttl=999) is None
+
+
+def test_concurrent_writers_for_one_key_leave_a_valid_entry(tmp_path, monkeypatch):
+    cache = DiskCache(tmp_path)
+    writers = 8
+    # Hold every writer after its temp file is written so all of them are in flight
+    # before any of them replaces the entry.
+    barrier = threading.Barrier(writers, timeout=10)
+    real_fsync = os.fsync
+
+    def synchronised_fsync(fd: int) -> None:
+        real_fsync(fd)
+        barrier.wait()
+
+    monkeypatch.setattr("weather_bureau_light.datahub.os.fsync", synchronised_fsync)
+    errors: list[BaseException] = []
+
+    def write(n: int) -> None:
+        try:
+            cache.set("shared", {"writer": n})
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=write, args=(n,)) for n in range(writers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    files = list(tmp_path.iterdir())
+    assert [f.suffix for f in files] == [".json"]
+    envelope = json.loads(files[0].read_text())
+    assert set(envelope) == {"stored_at", "payload"}
+    assert envelope["payload"]["writer"] in range(writers)
+    assert cache.get("shared", ttl=999) == envelope["payload"]
+
+
+@pytest.mark.parametrize("failing_step", ["dumps", "fsync", "replace"])
+def test_failed_write_keeps_the_previous_entry(tmp_path, monkeypatch, failing_step):
+    cache = DiskCache(tmp_path)
+    cache.set("k", {"version": 1})
+    original = cache.get_entry("k", ttl=999)
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    target = {"dumps": "json.dumps", "fsync": "os.fsync", "replace": "os.replace"}[failing_step]
+    monkeypatch.setattr(f"weather_bureau_light.datahub.{target}", boom)
+    with pytest.raises(OSError, match="disk full"):
+        cache.set("k", {"version": 2})
+    monkeypatch.undo()
+
+    assert cache.get_entry("k", ttl=999) == original
+    assert [f.suffix for f in tmp_path.iterdir()] == [".json"]
+
+
+def test_temp_files_are_not_read_as_cache_entries(tmp_path):
+    cache = DiskCache(tmp_path)
+    path = cache._path("k")
+    envelope = {"stored_at": time.time(), "payload": {"a": 1}}
+    (tmp_path / f".{path.stem}.partial.tmp").write_text(json.dumps(envelope))
+    assert cache.get("k", ttl=999) is None
 
 
 def test_forecast_passes_parameter_name_filter(config):
