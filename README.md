@@ -94,6 +94,46 @@ development only and the service refuses to start with it unless `WBL_HOST` is
 `127.0.0.1`, `::1` or `localhost`, because the debugger lets anyone who can reach it run
 code.
 
+### Limits
+
+The service protects the provider quotas and its own threads by bounding input and the
+work done on a cache miss. Everything is configurable in `.env`:
+
+| Setting | Default | Limits |
+| --- | --- | --- |
+| `WBL_MAX_SEARCH_LENGTH` | 100 | Characters in a search, after trimming. |
+| `WBL_MAX_NAME_LENGTH` | 80 | Characters in the `name` display name on a forecast URL. |
+| `WBL_SEARCH_RATE` | 30 | Geocoder requests per minute. |
+| `WBL_FORECAST_MISS_RATE` | 60 | DataHub requests per minute, made when the cache has no usable entry. Each retry counts. |
+| `WBL_MAX_IN_FLIGHT` | 4 | Provider requests at once, shared by DataHub, the geocoder and warnings. |
+| `WBL_IN_FLIGHT_WAIT` | 5 | Seconds a request waits for one of those places before it is throttled. |
+
+When a limit is hit:
+
+- **Too long.** An over-long search gets a `400` page without any provider request. So
+  does an over-long `name`. A forecast URL whose site id is not up to 32 letters, digits,
+  `-` or `_` is "Unknown location" (`404`) without loading the site list.
+- **Rate or in-flight limit.** The page is a `429` with a `Retry-After` header (whole
+  seconds) and the message "Too many requests right now". Limits recover as the buckets
+  refill, at the rate shown above.
+- **Stale data.** If a forecast request is throttled but an older copy is cached, the
+  page shows that copy with the usual "Live update failed" banner instead of a `429`.
+- **Warnings.** A throttled warnings request leaves the warnings off the page.
+- **Site names.** A throttled place-name lookup leaves the site unnamed on the forecast
+  page, rather than refusing the page.
+
+Pages, static files and `/healthz` that need no provider request are never throttled.
+Throttling is local, so it is not recorded as a provider failure and does not make
+`/healthz` report `degraded`.
+
+Simultaneous requests for the same missing cache entry share one provider request. The
+others wait for it, then read the result from the cache. If it failed, they fail too,
+without each trying again.
+
+The limits are global, not per client. Behind a proxy every client looks like the
+proxy's address, so a per-client limit would not distinguish them, and this is a
+personal or household service. Raise the limits if several people use one instance.
+
 ### Run as a macOS service
 
 For a per-user background service, macOS uses `launchd`. Create a LaunchAgent at

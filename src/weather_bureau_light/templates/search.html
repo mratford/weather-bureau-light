@@ -4,7 +4,9 @@
 {% block content %}
 <h1 class="place">Search</h1>
 
-{% if not query %}
+{% if message %}
+<p class="hint-block">{{ message }}</p>
+{% elif not query %}
 <p class="hint-block">Type a place name in the box above.</p>
 {% elif not results %}
 <p class="hint-block">No sites matched &ldquo;{{ query }}&rdquo;.</p>

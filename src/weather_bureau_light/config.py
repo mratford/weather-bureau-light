@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
+from . import _int
 from .origins import Origin, OriginError, parse_origin, parse_trusted_origin
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -162,6 +163,17 @@ class Config:
     # Host header values the app answers to, without ports. A leading dot also matches
     # subdomains.
     trusted_hosts: tuple[str, ...] = LOOPBACK_HOSTS
+    # Longest accepted search text, after trimming, and display name, in characters.
+    max_search_length: int = 100
+    max_name_length: int = 80
+    # Global limits on work that goes upstream, per minute: geocoder searches and
+    # DataHub requests that missed the cache.
+    search_rate: int = 30
+    forecast_miss_rate: int = 60
+    # Provider requests allowed at once, across all providers, and how many seconds a
+    # request waits for a place before it is throttled.
+    max_in_flight: int = 4
+    in_flight_wait: int = 5
 
     @classmethod
     def from_env(cls) -> Config:
@@ -190,4 +202,10 @@ class Config:
             trusted_hosts=_trusted_hosts(
                 os.environ.get("WBL_TRUSTED_HOSTS", ""), os.environ.get("WBL_HOST", "127.0.0.1")
             ),
+            max_search_length=_int(os.environ, "WBL_MAX_SEARCH_LENGTH", 100, 1, 1000),
+            max_name_length=_int(os.environ, "WBL_MAX_NAME_LENGTH", 80, 1, 1000),
+            search_rate=_int(os.environ, "WBL_SEARCH_RATE", 30, 1, 6000),
+            forecast_miss_rate=_int(os.environ, "WBL_FORECAST_MISS_RATE", 60, 1, 6000),
+            max_in_flight=_int(os.environ, "WBL_MAX_IN_FLIGHT", 4, 1, 64),
+            in_flight_wait=_int(os.environ, "WBL_IN_FLIGHT_WAIT", 5, 1, 60),
         )

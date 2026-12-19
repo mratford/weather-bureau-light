@@ -25,6 +25,12 @@ VARIABLES = [
     "WBL_SITE_TTL",
     "WBL_DEFAULT_SITE",
     "WBL_WARNINGS_TTL",
+    "WBL_MAX_SEARCH_LENGTH",
+    "WBL_MAX_NAME_LENGTH",
+    "WBL_SEARCH_RATE",
+    "WBL_FORECAST_MISS_RATE",
+    "WBL_MAX_IN_FLIGHT",
+    "WBL_IN_FLIGHT_WAIT",
 ]
 
 
@@ -133,4 +139,40 @@ def test_invalid_idna_host_is_a_config_error(monkeypatch):
     monkeypatch.delenv("WBL_TRUSTED_ORIGINS")
     monkeypatch.setenv("WBL_BASE_URL", "https://xn--data-hub.example/x")
     with pytest.raises(ConfigError, match="WBL_BASE_URL"):
+        Config.from_env()
+
+
+LIMITS = {
+    "WBL_MAX_SEARCH_LENGTH": "max_search_length",
+    "WBL_MAX_NAME_LENGTH": "max_name_length",
+    "WBL_SEARCH_RATE": "search_rate",
+    "WBL_FORECAST_MISS_RATE": "forecast_miss_rate",
+    "WBL_MAX_IN_FLIGHT": "max_in_flight",
+    "WBL_IN_FLIGHT_WAIT": "in_flight_wait",
+}
+
+
+def test_limits_default_to_the_documented_values():
+    config = Config.from_env()
+    assert (
+        config.max_search_length,
+        config.max_name_length,
+        config.search_rate,
+        config.forecast_miss_rate,
+        config.max_in_flight,
+        config.in_flight_wait,
+    ) == (100, 80, 30, 60, 4, 5)
+
+
+@pytest.mark.parametrize("name", LIMITS)
+def test_limits_can_be_set_from_the_environment(monkeypatch, name):
+    monkeypatch.setenv(name, "7")
+    assert getattr(Config.from_env(), LIMITS[name]) == 7
+
+
+@pytest.mark.parametrize("name", LIMITS)
+@pytest.mark.parametrize("value", ["abc", "1.5", "0", "-1", "100000"])
+def test_bad_limits_are_configuration_errors(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError, match=name):
         Config.from_env()

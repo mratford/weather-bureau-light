@@ -168,8 +168,8 @@ def make_stack(config, monkeypatch):
 
     monkeypatch.setattr(model, "_now", lambda tz: TEST_NOW.astimezone(tz))
 
-    def make(provider=provider_ok, geocoder=geocoder_handler, config=config):
-        return build_stack(config, provider, geocoder)
+    def make(provider=provider_ok, geocoder=geocoder_handler, config=config, gate=None):
+        return build_stack(config, provider, geocoder, gate)
 
     return make
 

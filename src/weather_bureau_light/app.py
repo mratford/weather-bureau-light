@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Collection
 from datetime import datetime
 
@@ -12,6 +13,7 @@ from werkzeug.exceptions import HTTPException
 from .config import LOOPBACK_HOSTS, UK_TZ, Config, ConfigError
 from .datahub import DataHubError
 from .hosts import host_is_trusted
+from .limits import Throttled
 from .logs import describe
 from .season import palette_for
 from .service import ForecastService
@@ -23,6 +25,11 @@ FORECAST_UNAVAILABLE = "The forecast is unavailable right now. Please try again 
 NOT_SET_UP = "The service is not set up correctly."
 UNEXPECTED = "Something went wrong. Please try again in a few minutes."
 UNKNOWN_HOST = "This service does not answer to that address."
+SEARCH_TOO_LONG = "That search is too long. Please use a shorter place name or postcode."
+NAME_TOO_LONG = "That place name is too long."
+
+# Spot-site ids are short and alphanumeric. Anything else cannot be in the catalogue.
+SITE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 
 def _stamp(moment: datetime | None) -> str | None:
@@ -76,6 +83,10 @@ def create_app(config: Config | None = None, service: ForecastService | None = N
     @app.route("/search")
     def search():
         query = (request.args.get("q") or "").strip()
+        # Checked before any geocoder or catalogue work. The text is not echoed back.
+        if len(query) > app.config["WBL"].max_search_length:
+            page = render_template("search.html", query="", results=[], message=SEARCH_TOO_LONG)
+            return page, 400
         results = svc().search(query) if query else []
         if len(results) == 1:
             return redirect(url_for("forecast", site_id=results[0].site.id, name=query))
@@ -83,13 +94,20 @@ def create_app(config: Config | None = None, service: ForecastService | None = N
 
     @app.route("/forecast/<site_id>")
     def forecast(site_id: str):
+        # Both are checked before the catalogue is loaded or a provider is asked.
+        if not SITE_ID_RE.fullmatch(site_id):
+            abort(404, "Unknown location.")
+        name = request.args.get("name")
+        if name and len(name) > app.config["WBL"].max_name_length:
+            abort(400, NAME_TOO_LONG)
+
         service = svc()
         site = service.site(site_id)
         if site is None:
             abort(404, "Unknown location.")
         # Keep the name supplied by the search when one is available.
-        if request.args.get("name"):
-            site = site.named(request.args["name"])
+        if name:
+            site = site.named(name)
 
         data = service.forecast(site)
         selected = data.day(request.args.get("date"))
@@ -126,6 +144,19 @@ def create_app(config: Config | None = None, service: ForecastService | None = N
     def datahub_error(exc: DataHubError):
         log.error("DataHub error: %s", describe(exc))
         return render_template("error.html", message=FORECAST_UNAVAILABLE), 502
+
+    @app.errorhandler(Throttled)
+    def throttled(exc: Throttled):
+        log.warning("Request throttled: %s", describe(exc))
+        message = (
+            "Too many requests right now. Please try again in "
+            f"{exc.retry_after} second{'' if exc.retry_after == 1 else 's'}."
+        )
+        response = app.make_response(
+            (render_template("error.html", heading="Too many requests", message=message), 429)
+        )
+        response.headers["Retry-After"] = str(exc.retry_after)
+        return response
 
     @app.errorhandler(ConfigError)
     def config_error(exc: ConfigError):

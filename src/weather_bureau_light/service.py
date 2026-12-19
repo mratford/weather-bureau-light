@@ -16,6 +16,7 @@ from .config import (
 )
 from .datahub import DataHubClient, DataHubError, DiskCache
 from .geocode import Geocoder, Place
+from .limits import ProviderGate, Throttled
 from .logs import describe
 from .parameters import PERCENTILE_FIELDS, PROBABILITY_FIELDS
 from .sites import Site, SiteCatalogue, haversine_km
@@ -40,13 +41,17 @@ class ForecastService:
         client: DataHubClient | None = None,
         geocoder: Geocoder | None = None,
         warnings_client: WarningsClient | None = None,
+        gate: ProviderGate | None = None,
     ) -> None:
         self.config = config
-        self.client = client or DataHubClient(config)
-        self.geocoder = geocoder or Geocoder(DiskCache(config.cache_dir))
+        # One gate is shared by every client this service creates, so the limits cover
+        # all provider work together.
+        self.gate = gate or ProviderGate.from_config(config)
+        self.client = client or DataHubClient(config, gate=self.gate)
+        self.geocoder = geocoder or Geocoder(DiskCache(config.cache_dir), gate=self.gate)
         # Test and offline clients should not make unexpected live warning requests.
         self.warnings_client = warnings_client or (
-            WarningsClient(config) if client is None else None
+            WarningsClient(config, gate=self.gate) if client is None else None
         )
         self._catalogue: SiteCatalogue | None = None
         self._resolutions: dict[str, parameters.Resolution] = {}
@@ -174,7 +179,7 @@ class ForecastService:
                 PROBABILITIES_COLLECTION, site, PROBABILITY_FIELDS
             )
             fetches.append(probability_fetch)
-        except (DataHubError, covjson.CovJsonError) as exc:
+        except (DataHubError, Throttled, covjson.CovJsonError) as exc:
             # The forecast page can still be used without the precipitation row.
             log.warning(
                 "probabilities unavailable, precipitation row will be blank: %s", describe(exc)

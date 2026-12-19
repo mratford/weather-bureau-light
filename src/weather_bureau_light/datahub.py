@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from .config import BASE_URL_V1, BASE_URL_V2, DEFAULT_INSTANCE, UK_TZ, Config
+from .limits import ProviderGate, Throttled
 from .logs import describe
 from .origins import OriginError, get_trusted
 
@@ -160,10 +161,16 @@ class DiskCache:
 
 
 class DataHubClient:
-    def __init__(self, config: Config, client: httpx.Client | None = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        client: httpx.Client | None = None,
+        gate: ProviderGate | None = None,
+    ) -> None:
         self.config = config
         self.base_url = config.base_url
         self.cache = DiskCache(config.cache_dir)
+        self.gate = gate or ProviderGate()
         # The key is added per request, once the destination has been checked.
         self._client = client or httpx.Client(
             headers={"accept": "application/json"},
@@ -189,18 +196,32 @@ class DataHubClient:
 
     def _request(self, path: str, params: dict[str, str] | None) -> Any:
         url = f"{self.base_url}{path}"
-        # What the last retryable failure was, for the error raised after the final attempt.
+        # What the last retryable failure was, for the error raised when attempts end.
         last_category, last_status = "error", None
+        attempts = 0
 
         for attempt in range(3):
+            if attempt:
+                # Back off between attempts, holding no in-flight slot.
+                time.sleep(2 ** (attempt - 1))
             try:
-                response = get_trusted(
-                    self._client,
-                    url,
-                    self.config.trusted_origins,
-                    headers={"apikey": self.config.api_key},
-                    params=params,
-                )
+                # Each attempt takes a slot and a token, so the limits count the requests
+                # the provider sees, and a slot is held only while one is in progress.
+                with self.gate.upstream(self.gate.forecast):
+                    attempts += 1
+                    response = get_trusted(
+                        self._client,
+                        url,
+                        self.config.trusted_origins,
+                        headers={"apikey": self.config.api_key},
+                        params=params,
+                    )
+            except Throttled:
+                if attempt == 0:
+                    raise
+                # The provider did fail, so report that rather than the local limit.
+                log.warning("not retrying: throttled locally after %d attempt(s)", attempts)
+                break
             except OriginError as exc:
                 raise DataHubError(
                     f"Refusing to send the API key: {exc}", category="untrusted_origin"
@@ -208,7 +229,6 @@ class DataHubClient:
             except httpx.HTTPError as exc:
                 last_category, last_status = "network", None
                 log.warning("request failed (attempt %d): %s", attempt + 1, describe(exc))
-                time.sleep(2**attempt)
                 continue
 
             status = response.status_code
@@ -236,7 +256,6 @@ class DataHubClient:
                 )
             if 500 <= status < 600:
                 last_category, last_status = "server_error", status
-                time.sleep(2**attempt)
                 continue
             raise DataHubError(
                 f"HTTP {status} from {url}: {response.text[:200]}",
@@ -245,7 +264,7 @@ class DataHubClient:
             )
 
         raise DataHubError(
-            f"Request to {url} failed after 3 attempts ({last_category})",
+            f"Request to {url} failed after {attempts} attempt(s) ({last_category})",
             category=last_category,
             status=last_status,
         )
@@ -274,23 +293,34 @@ class DataHubClient:
         if cached is not None:
             return Fetched(cached.payload, retrieved_at=_local(cached.stored_at))
 
+        def lookup() -> Fetched | None:
+            entry = self.cache.get_entry(cache_key, ttl, hour_aligned=hour_aligned)
+            return None if entry is None else Fetched(entry.payload, _local(entry.stored_at))
+
+        def produce() -> Fetched:
+            # _request takes an in-flight slot and a token for each attempt.
+            try:
+                payload = self._request(path, params)
+            except DataHubError as exc:
+                self.last_failure_at = _local(time.time())
+                self.last_failure = exc.category
+                raise
+            now = time.time()
+            self.last_success_at = _local(now)
+            self.cache.set(cache_key, payload)
+            return Fetched(payload, retrieved_at=_local(now))
+
         try:
-            payload = self._request(path, params)
-        except DataHubError as exc:
-            self.last_failure_at = _local(time.time())
-            self.last_failure = exc.category
-            # A stale forecast is still useful during an outage, provided the page
-            # identifies it as stale.
+            return self.gate.coalesce(cache_key, lookup, produce)
+        except (DataHubError, Throttled) as exc:
+            # A stale forecast is still useful during an outage or when local limits
+            # apply, provided the page identifies it as stale. Throttling is not a
+            # provider failure, so it is not recorded as one above.
             stale = self.cache.get_entry(cache_key, ttl=10**9)
             if stale is not None:
                 log.warning("serving stale cache after a %s failure", exc.category)
                 return Fetched(stale.payload, retrieved_at=_local(stale.stored_at), stale=True)
             raise
-
-        now = time.time()
-        self.last_success_at = _local(now)
-        self.cache.set(cache_key, payload)
-        return Fetched(payload, retrieved_at=_local(now))
 
     def ensure_base_url(self) -> str:
         """Choose a service version accepted by this key.
@@ -310,6 +340,8 @@ class DataHubClient:
                 log.info("using base URL version %s", _version_label(base))
                 return base
             except DataHubError as exc:
+                # Only provider errors move on to the next version. Throttled is not
+                # one, so it propagates and the check is retried on the next request.
                 last = exc
                 errors.append(f"{base}: {exc}")
         # Report why the last version failed, which may be an outage rather than the key.
