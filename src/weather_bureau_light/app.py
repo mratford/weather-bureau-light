@@ -89,7 +89,11 @@ def create_app(config: Config | None = None, service: ForecastService | None = N
             return page, 400
         results = svc().search(query) if query else []
         if len(results) == 1:
-            return redirect(url_for("forecast", site_id=results[0].site.id, name=query))
+            # Name the page with the place found rather than the text typed, which may be
+            # longer than a display name is allowed to be.
+            place = results[0].place.name
+            name = place if len(place) <= app.config["WBL"].max_name_length else None
+            return redirect(url_for("forecast", site_id=results[0].site.id, name=name))
         return render_template("search.html", query=query, results=results)
 
     @app.route("/forecast/<site_id>")

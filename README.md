@@ -145,6 +145,12 @@ work done on a cache miss, using the limits in [Settings](#settings). When one i
   refill, at the rate in Settings.
 - **Stale data.** If a forecast request is throttled but an older copy is cached, the
   page shows that copy with the usual "Live update failed" banner instead of a `429`.
+- **Waiting for another request.** A request that waits on an identical one already in
+  progress waits no longer than `WBL_IN_FLIGHT_WAIT`. After that it is throttled in the
+  same way (stale data if there is any, otherwise `429`) rather than tying up a thread.
+- **Default location.** If `WBL_DEFAULT_SITE` is a place name that needs a search and
+  searching is throttled, `/` goes to the default Brentwood site instead of refusing.
+  `/` still gets a `429` if the site list itself cannot be loaded.
 - **Warnings.** A throttled warnings request leaves the warnings off the page.
 - **Site names.** A throttled place-name lookup leaves the site unnamed on the forecast
   page, rather than refusing the page.
@@ -160,8 +166,8 @@ Throttling is local, so it is not recorded as a provider failure and does not ma
 `/healthz` report `degraded`.
 
 Simultaneous requests for the same missing cache entry share one provider request. The
-others wait for it, then read the result from the cache. If it failed, they fail too,
-without each trying again.
+others wait for it (see above), then read the result from the cache. If it failed, they
+fail too, without each trying again.
 
 The limits are global, not per client. Behind a proxy every client looks like the
 proxy's address, so a per-client limit would not distinguish them, and this is a

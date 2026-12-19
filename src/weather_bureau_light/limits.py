@@ -145,9 +145,11 @@ class ProviderGate:
 
         Of the callers that miss on one key at once, the first (the leader) runs
         `produce`, which should store its result where `lookup` finds it. The others wait
-        for it, then look again. If they still find nothing and the leader failed, they
-        raise a copy of its exception rather than each going upstream. The key is
-        removed when the leader finishes, so no per-key state outlives the request.
+        for it, up to the in-flight wait, then look again. A waiter whose wait runs out
+        raises Throttled rather than taking over. If they still find nothing and the
+        leader failed, they raise a copy of its exception rather than each going
+        upstream. The key is removed when the leader finishes, so no per-key state
+        outlives the request.
         """
         while True:
             with self._lock:
@@ -171,7 +173,13 @@ class ProviderGate:
                         del self._flights[key]
                     flight.done.set()
 
-            flight.done.wait()
+            finished = flight.done.wait(self.wait)
+            with self._lock:
+                flight.waiters -= 1
+            if not finished:
+                # A slow leader must not tie up every worker thread. Waiting is bounded
+                # like waiting for an in-flight slot, and the caller does not take over.
+                raise Throttled(math.ceil(self.wait))
             hit = lookup()
             if hit is not None:
                 return hit

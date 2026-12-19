@@ -19,6 +19,7 @@ from weather_bureau_light.logs import describe
 from weather_bureau_light.warnings import WarningsClient, WarningsError
 
 from bpf_fixtures import PLACES_RESPONSE, SITE_ID
+from conftest import geocoder_handler
 from real_stack import provider_ok
 
 # Provider requests made by the first page for an uncached site: the version check, the
@@ -715,16 +716,29 @@ def test_a_throttled_reverse_lookup_leaves_the_page_unnamed(make_stack):
     assert "Brentwood" in text(stack.client.get(f"/forecast/{SITE_ID}"))
 
 
-def test_a_throttled_default_site_search_gives_429(make_stack, config):
-    clock = FakeClock()
+def test_a_throttled_default_site_search_falls_back_to_the_nearest_site(make_stack, config, caplog):
     stack = make_stack(
         config=replace(config, default_site="Chelmsford"),
-        gate=ProviderGate(search_rate=1, clock=clock),
+        gate=ProviderGate(search_rate=1, clock=FakeClock()),
     )
     assert stack.gate.search.try_acquire() == 0
-    response = stack.client.get("/")
-    assert response.status_code == 429
-    assert response.headers["Retry-After"] == "60"
+    with caplog.at_level(logging.WARNING):
+        response = stack.client.get("/")
+    assert response.status_code == 302
+    assert response.headers["Location"].endswith(f"/forecast/{SITE_ID}")
+    assert "category=throttled" in caplog.text
+    assert "Chelmsford" not in caplog.text
+    assert stack.geocoder.seen == []
+
+
+def test_the_home_page_is_throttled_only_when_the_catalogue_is_unavailable(make_stack, config):
+    stack = make_stack(
+        config=replace(config, default_site="Chelmsford"),
+        gate=ProviderGate(forecast_rate=1, clock=FakeClock()),
+    )
+    assert stack.gate.forecast.try_acquire() == 0
+    assert stack.client.get("/").status_code == 429
+    assert stack.provider.seen == []
 
 
 def test_throttled_warnings_are_omitted_and_logged_by_category(service, config, caplog):
@@ -768,6 +782,86 @@ def test_invalid_json_from_the_geocoder_does_not_break_the_search_page(make_stac
     response = stack.client.get("/search?q=Brent")
     assert response.status_code == 200
     assert "No sites matched" in text(response)
+
+
+# --- Single-hit search redirects --------------------------------------------------
+
+
+def one_place_geocoder(name: str):
+    row = {**PLACES_RESPONSE["result"][0], "name_1": name}
+
+    def handler(request):
+        if request.url.path == "/places":
+            return httpx.Response(200, json={"status": 200, "result": [row]})
+        return geocoder_handler(request)
+
+    return handler
+
+
+def test_a_long_search_with_one_result_redirects_with_the_place_name(make_stack):
+    stack = make_stack(geocoder=one_place_geocoder("Brentwood"))
+    query = "a" * 90
+    response = stack.client.get(f"/search?q={query}")
+    assert response.status_code == 302
+    assert response.headers["Location"].endswith(f"/forecast/{SITE_ID}?name=Brentwood")
+    assert query not in response.headers["Location"]
+    assert stack.client.get(f"/search?q={query}", follow_redirects=True).status_code == 200
+
+
+def test_a_single_result_with_an_over_long_place_name_redirects_without_a_name(make_stack):
+    stack = make_stack(geocoder=one_place_geocoder("B" * 100))
+    response = stack.client.get("/search?q=Brent")
+    assert response.status_code == 302
+    assert response.headers["Location"].endswith(f"/forecast/{SITE_ID}")
+    assert stack.client.get("/search?q=Brent", follow_redirects=True).status_code == 200
+
+
+# --- Waiting for a leader -----------------------------------------------------------
+
+
+def test_a_waiter_is_throttled_when_the_leader_takes_too_long(config):
+    handler = BlockingHandler()
+    gate = ProviderGate(wait=0.05)
+    client = datahub(config, handler, gate)
+    key = datahub_key(client, "/slow")
+
+    leader, outcomes = run_in_threads([lambda: client.fetch("/slow")])
+    wait_until(handler.entered.is_set)
+    with pytest.raises(Throttled) as caught:
+        client.fetch("/slow")
+    assert caught.value.retry_after == 1
+    assert handler.calls == 1
+    assert client.last_failure_at is None
+    # The timed-out waiter has left, and the leader's key is still the only state.
+    assert gate.waiting(key) == 0
+    assert gate.in_progress() == 1
+
+    handler.release.set()
+    join(leader)
+    assert outcomes[0][0] == "ok"
+    assert gate.in_progress() == 0
+    assert handler.calls == 1
+
+
+def test_a_timed_out_waiter_is_served_stale_data_when_there_is_some(config):
+    handler = BlockingHandler()
+    handler.release.set()
+    gate = ProviderGate(wait=0.05)
+    client = datahub(config, handler, gate)
+    client.fetch("/data")
+    age_cache(config.cache_dir)
+    handler.release.clear()
+    handler.entered.clear()
+
+    leader, _ = run_in_threads([lambda: client.fetch("/data")])
+    wait_until(handler.entered.is_set)
+    fetched = client.fetch("/data")
+    assert fetched.stale is True
+    assert handler.calls == 2
+    assert client.last_failure_at is None
+    handler.release.set()
+    join(leader)
+    assert gate.in_progress() == 0
 
 
 # --- Bounded memory ---------------------------------------------------------------

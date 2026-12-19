@@ -102,7 +102,13 @@ class ForecastService:
         if configured:
             site = self.catalogue.get(configured)
             if site is None:
-                hits = self.search(configured, limit=1)
+                try:
+                    hits = self.search(configured, limit=1)
+                except Throttled as exc:
+                    # Searching is a nicety here; use the fallback rather than refuse
+                    # the home page. The configured value is not logged.
+                    log.warning("WBL_DEFAULT_SITE search skipped: %s", describe(exc))
+                    hits = []
                 if hits:
                     site = hits[0].site
                     log.info("WBL_DEFAULT_SITE resolved by search")
