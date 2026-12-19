@@ -53,6 +53,47 @@ uv run weather-bureau-light
 ```
 and open <http://127.0.0.1:5000/>.
 
+This runs a single [waitress](https://docs.pylonsproject.org/projects/waitress/) process
+with a bounded thread pool, which keeps the provider health state in one place. Tune it
+with `WBL_THREADS` (default 8), `WBL_CONNECTION_LIMIT` (64) and `WBL_CHANNEL_TIMEOUT`
+(30 seconds before an idle connection is dropped). Request headers and bodies are capped
+at small sizes, since the page only answers `GET` requests.
+
+### Network access
+
+By default the service listens on `127.0.0.1`, so only this machine can connect, and it
+answers only to the `Host` names `localhost`, `127.0.0.1` and `[::1]`, plus `WBL_HOST`
+when that is a specific address. Anything else, such as a request made through a name
+that points at the machine from elsewhere, gets a plain `400`. List the names you use in
+`WBL_TRUSTED_HOSTS`, comma-separated, as names or addresses without ports:
+
+```
+WBL_TRUSTED_HOSTS=localhost,127.0.0.1,mymac.local,192.168.1.20
+```
+
+The list replaces the defaults, so include `localhost` and `127.0.0.1` if you still
+use them (`curl` checks in particular). Matching is exact and case-insensitive,
+and a request with no `Host` header is refused. A name with a leading dot, such as
+`.example.lan`, matches that name and all its subdomains. IPv6 addresses are written
+as you would in a URL, with or without brackets, and match however the browser spells them.
+
+- **Keeping existing bookmarks working.** Before upgrading an instance that listens on
+  `0.0.0.0`, list every name or address your bookmarks use (for example `mymac.local`
+  and `192.168.1.20`) in `WBL_TRUSTED_HOSTS`. Until you do, the service still starts,
+  logs a warning, and answers those names with `400`.
+- **A loopback listener behind a private proxy.** Keep `WBL_HOST=127.0.0.1`, have the
+  proxy forward to it, and list the `Host` the proxy sends. `X-Forwarded-*` and
+  `Forwarded` headers are ignored, so the client address and scheme the app sees are the
+  proxy's.
+- **Host checks are not access control.** They decide which names the app answers to,
+  not which devices may connect. Restrict that with the listener address, a firewall or
+  the proxy.
+
+`WBL_DEBUG=1` runs Flask's development server with its debugger and reloader. It is for
+development only and the service refuses to start with it unless `WBL_HOST` is
+`127.0.0.1`, `::1` or `localhost`, because the debugger lets anyone who can reach it run
+code.
+
 ### Run as a macOS service
 
 For a per-user background service, macOS uses `launchd`. Create a LaunchAgent at
@@ -113,6 +154,10 @@ tail -f "$HOME/Library/Logs/weather-bureau-light.log"
 # Stop and unload the service
 launchctl bootout "gui/$(id -u)/local.weather-bureau-light"
 ```
+
+The plist keeps running the same console script. After pulling a change that adds
+dependencies, run `uv sync` in the checkout so they are installed into its `.venv`
+before restarting, or the service will fail to start.
 
 After editing the plist itself, unload and bootstrap it again. The service reads
 the repository's `.env`, including `WBL_HOST` and `WBL_PORT`; check the configured

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -51,8 +53,59 @@ DEFAULT_LONGITUDE = 0.3053
 DEFAULT_SITE_NAME = "Brentwood"
 
 
+# Host header values accepted when WBL_TRUSTED_HOSTS is unset. An IPv6 address is
+# written in brackets, as it appears in a Host header.
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "[::1]")
+WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "[::]", ""})
+
+_HOST_NAME = re.compile(r"\.?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
+
+
 class ConfigError(RuntimeError):
     """Raised when required configuration is not provided."""
+
+
+def normalise_host(entry: str) -> str:
+    """Return a host name or address in the form a Host header carries it, without a port.
+
+    A name beginning with a dot also matches its subdomains. IPv6 addresses gain the
+    brackets a browser sends. Raises ValueError for anything else.
+    """
+    host = entry.strip().lower()
+    bare = host.removeprefix("[").removesuffix("]")
+    if ":" in bare:
+        try:
+            address = ipaddress.IPv6Address(bare)
+        except ValueError:
+            raise ValueError("a port or other extra text cannot be part of a host") from None
+        return f"[{address.compressed}]"
+    if not _HOST_NAME.fullmatch(host):
+        raise ValueError("use plain ASCII host names or addresses, such as mymac.local")
+    return host
+
+
+def _trusted_hosts(value: str, listen_host: str) -> tuple[str, ...]:
+    """Return the Host values to accept: the comma-separated `value`, or the defaults."""
+    entries = [entry for entry in value.split(",") if entry.strip()]
+    if not entries:
+        hosts = list(LOOPBACK_HOSTS)
+        if listen_host.strip().lower() not in WILDCARD_HOSTS:
+            try:
+                hosts.append(normalise_host(listen_host))
+            except ValueError:
+                pass
+        return tuple(dict.fromkeys(hosts))
+    hosts = []
+    for entry in entries:
+        try:
+            hosts.append(normalise_host(entry))
+        except ValueError as exc:
+            raise ConfigError(
+                f"WBL_TRUSTED_HOSTS entry {entry.strip()!r} is not valid: {exc}. List "
+                "comma-separated host names or addresses without ports, such as "
+                "localhost,mymac.local,192.168.1.20."
+            ) from exc
+    return tuple(dict.fromkeys(hosts))
 
 
 def _trusted_origins(value: str) -> frozenset[Origin]:
@@ -106,6 +159,9 @@ class Config:
     warnings_cache_ttl: int = 60
     # Origins that may receive a provider credential, including redirect destinations.
     trusted_origins: frozenset[Origin] = DEFAULT_TRUSTED_ORIGINS
+    # Host header values the app answers to, without ports. A leading dot also matches
+    # subdomains.
+    trusted_hosts: tuple[str, ...] = LOOPBACK_HOSTS
 
     @classmethod
     def from_env(cls) -> Config:
@@ -131,4 +187,7 @@ class Config:
             nswws_base_url=nswws_base_url,
             warnings_cache_ttl=int(os.environ.get("WBL_WARNINGS_TTL", "60")),
             trusted_origins=trusted,
+            trusted_hosts=_trusted_hosts(
+                os.environ.get("WBL_TRUSTED_HOSTS", ""), os.environ.get("WBL_HOST", "127.0.0.1")
+            ),
         )

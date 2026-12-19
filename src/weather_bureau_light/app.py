@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
 from datetime import datetime
 
 from flask import Flask, abort, jsonify, redirect, render_template, request, url_for
 from werkzeug.exceptions import HTTPException
 
-from .config import UK_TZ, Config, ConfigError
+from .config import LOOPBACK_HOSTS, UK_TZ, Config, ConfigError
 from .datahub import DataHubError
+from .hosts import host_is_trusted
 from .logs import describe
 from .season import palette_for
 from .service import ForecastService
@@ -20,16 +22,41 @@ log = logging.getLogger(__name__)
 FORECAST_UNAVAILABLE = "The forecast is unavailable right now. Please try again in a few minutes."
 NOT_SET_UP = "The service is not set up correctly."
 UNEXPECTED = "Something went wrong. Please try again in a few minutes."
+UNKNOWN_HOST = "This service does not answer to that address."
 
 
 def _stamp(moment: datetime | None) -> str | None:
     return None if moment is None else moment.isoformat(timespec="seconds")
 
 
+def _require_trusted_host(wsgi_app, trusted: Collection[str]):
+    """Wrap `wsgi_app` so a request whose Host is not listed gets a 400 before routing.
+
+    Only the Host header the server received counts. Forwarded headers are not read, and
+    the rejected value is neither echoed nor logged.
+    """
+    body = UNKNOWN_HOST.encode()
+    headers = [
+        ("Content-Type", "text/plain; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+    ]
+
+    def check(environ, start_response):
+        if not host_is_trusted(environ.get("HTTP_HOST"), trusted):
+            start_response("400 Bad Request", headers)
+            return [body]
+        return wsgi_app(environ, start_response)
+
+    return check
+
+
 def create_app(config: Config | None = None, service: ForecastService | None = None) -> Flask:
     app = Flask(__name__)
     app.config["WBL"] = config or Config.from_env()
     app.config["SERVICE"] = service or ForecastService(app.config["WBL"])
+    app.wsgi_app = _require_trusted_host(
+        app.wsgi_app, app.config["WBL"].trusted_hosts or LOOPBACK_HOSTS
+    )
 
     def svc() -> ForecastService:
         return app.config["SERVICE"]
