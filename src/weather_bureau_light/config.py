@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
+from .origins import Origin, OriginError, parse_origin, parse_trusted_origin
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 load_dotenv(PROJECT_ROOT / ".env")
@@ -22,6 +24,11 @@ BASE_URL_V1 = "https://data.hub.api.metoffice.gov.uk/mo-site-specific-blended-pr
 # NSWWS is a separate Weather DataHub product. Its Atom feed identifies the current
 # warnings snapshot, so callers need only this service root.
 NSWWS_BASE_URL = "https://data.hub.api.metoffice.gov.uk/nswws/v1.1"
+
+# Credentials are sent only to this origin unless WBL_TRUSTED_ORIGINS lists others. The
+# forecast and warnings products share it.
+DEFAULT_ORIGIN = "https://data.hub.api.metoffice.gov.uk"
+DEFAULT_TRUSTED_ORIGINS: frozenset[Origin] = frozenset({parse_origin(DEFAULT_ORIGIN)})
 
 # These ids were confirmed by scripts/discover.py. They differ from the ids in the
 # Met Office sample client, which still uses improver-*-spot-uk.
@@ -48,6 +55,34 @@ class ConfigError(RuntimeError):
     """Raised when required configuration is not provided."""
 
 
+def _trusted_origins(value: str) -> frozenset[Origin]:
+    """Return the default origin plus the comma-separated origins in `value`."""
+    origins = set(DEFAULT_TRUSTED_ORIGINS)
+    for entry in value.split(","):
+        if not entry.strip():
+            continue
+        try:
+            origins.add(parse_trusted_origin(entry))
+        except OriginError as exc:
+            raise ConfigError(
+                f"WBL_TRUSTED_ORIGINS entry {entry.strip()!r} is not valid: {exc}. Use "
+                "comma-separated https origins such as https://host or https://host:8443."
+            ) from exc
+    return frozenset(origins)
+
+
+def _require_trusted(name: str, url: str, trusted: frozenset[Origin]) -> None:
+    try:
+        origin = parse_origin(url)
+    except OriginError as exc:
+        raise ConfigError(f"{name} is not an acceptable https URL: {exc}.") from exc
+    if origin not in trusted:
+        raise ConfigError(
+            f"{name} points at an origin that is not trusted. Add its origin (for "
+            "example https://host) to WBL_TRUSTED_ORIGINS to send the API key there."
+        )
+
+
 @dataclass(frozen=True)
 class Config:
     api_key: str
@@ -69,6 +104,8 @@ class Config:
     nswws_api_key: str = ""
     nswws_base_url: str = NSWWS_BASE_URL
     warnings_cache_ttl: int = 60
+    # Origins that may receive a provider credential, including redirect destinations.
+    trusted_origins: frozenset[Origin] = DEFAULT_TRUSTED_ORIGINS
 
     @classmethod
     def from_env(cls) -> Config:
@@ -78,14 +115,20 @@ class Config:
                 "METOFFICE_API_KEY is not set. Copy .env.example to .env and add your "
                 "Met Office DataHub API key."
             )
+        trusted = _trusted_origins(os.environ.get("WBL_TRUSTED_ORIGINS", ""))
+        base_url = os.environ.get("WBL_BASE_URL", BASE_URL_V2).rstrip("/")
+        nswws_base_url = os.environ.get("WBL_NSWWS_BASE_URL", NSWWS_BASE_URL).rstrip("/")
+        _require_trusted("WBL_BASE_URL", base_url, trusted)
+        _require_trusted("WBL_NSWWS_BASE_URL", nswws_base_url, trusted)
         return cls(
             api_key=api_key,
-            base_url=os.environ.get("WBL_BASE_URL", BASE_URL_V2).rstrip("/"),
+            base_url=base_url,
             cache_dir=Path(os.environ.get("WBL_CACHE_DIR", PROJECT_ROOT / ".cache")),
             cache_ttl=int(os.environ.get("WBL_CACHE_TTL", "900")),
             site_catalogue_ttl=int(os.environ.get("WBL_SITE_TTL", str(7 * 24 * 3600))),
             default_site=os.environ.get("WBL_DEFAULT_SITE") or None,
             nswws_api_key=os.environ.get("METOFFICE_NSWWS_API_KEY", "").strip(),
-            nswws_base_url=os.environ.get("WBL_NSWWS_BASE_URL", NSWWS_BASE_URL).rstrip("/"),
+            nswws_base_url=nswws_base_url,
             warnings_cache_ttl=int(os.environ.get("WBL_WARNINGS_TTL", "60")),
+            trusted_origins=trusted,
         )

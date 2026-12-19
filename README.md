@@ -33,6 +33,15 @@ To show Met Office Weather Warnings for the selected site, also set
 `METOFFICE_NSWWS_API_KEY` with a key for the NSWWS Public API. The warnings feed is
 optional; without it the forecast page is unchanged.
 
+API keys are sent only to `https://data.hub.api.metoffice.gov.uk`, the origin for both
+the forecast and warnings products, and redirects are followed only within that origin.
+To use another HTTPS origin, such as a private proxy, set `WBL_BASE_URL` (forecast) or
+`WBL_NSWWS_BASE_URL` (warnings) and list its origin in `WBL_TRUSTED_ORIGINS`, a
+comma-separated list such as `https://proxy.example,https://other.example:8443`. Each
+entry is a scheme and host with an optional port and no path; only `https` is accepted.
+Without the listing, the service refuses to start. Links in the warnings feed are
+checked against the same list, and a warning link that points elsewhere is ignored.
+
 Install the necessary Python packages with
 ```sh
 uv sync

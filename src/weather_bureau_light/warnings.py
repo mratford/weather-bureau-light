@@ -12,6 +12,7 @@ import httpx
 
 from .config import UK_TZ, Config
 from .datahub import DiskCache
+from .origins import OriginError, check_url, get_trusted
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 
@@ -129,13 +130,11 @@ class WarningsClient:
         self.config = config
         self.base_url = config.nswws_base_url
         self.cache = DiskCache(config.cache_dir)
+        # The key is added per request, once the destination has been checked.
         self._client = client or httpx.Client(
-            headers={
-                "apikey": config.nswws_api_key,
-                "accept": "application/xml, application/json",
-            },
+            headers={"accept": "application/xml, application/json"},
             timeout=30.0,
-            follow_redirects=True,
+            follow_redirects=False,
         )
 
     def close(self) -> None:
@@ -147,7 +146,14 @@ class WarningsClient:
         if cached is not None:
             return str(cached.payload)
         try:
-            response = self._client.get(url, headers={"accept": accept})
+            response = get_trusted(
+                self._client,
+                url,
+                self.config.trusted_origins,
+                headers={"apikey": self.config.nswws_api_key, "accept": accept},
+            )
+        except OriginError as exc:
+            raise WarningsError(f"Refusing to send the NSWWS key: {exc}") from exc
         except httpx.HTTPError as exc:
             raise WarningsError(f"NSWWS request failed: {exc}") from exc
         if response.status_code in (401, 403):
@@ -161,9 +167,8 @@ class WarningsClient:
         return payload
 
     def _issued_url(self) -> str | None:
-        xml = self._get(
-            f"{self.base_url}/objects/feed", "application/atom+xml, application/xml"
-        )
+        feed_url = f"{self.base_url}/objects/feed"
+        xml = self._get(feed_url, "application/atom+xml, application/xml")
         try:
             root = ET.fromstring(xml)
         except ET.ParseError as exc:
@@ -172,7 +177,12 @@ class WarningsClient:
             if link.attrib.get("rel") == "related":
                 href = link.attrib.get("href")
                 if href:
-                    return href
+                    # The link may be relative, so resolve it against the feed and check
+                    # the result before it is requested.
+                    try:
+                        return str(check_url(href, self.config.trusted_origins, base=feed_url))
+                    except OriginError as exc:
+                        raise WarningsError(f"NSWWS related link rejected: {exc}") from exc
         return None
 
     def for_site(self, latitude: float, longitude: float) -> list[Warning]:

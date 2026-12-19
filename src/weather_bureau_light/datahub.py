@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from .config import BASE_URL_V1, BASE_URL_V2, DEFAULT_INSTANCE, UK_TZ, Config
+from .origins import OriginError, get_trusted
 
 log = logging.getLogger(__name__)
 
@@ -134,10 +135,11 @@ class DataHubClient:
         self.config = config
         self.base_url = config.base_url
         self.cache = DiskCache(config.cache_dir)
+        # The key is added per request, once the destination has been checked.
         self._client = client or httpx.Client(
-            headers={"apikey": config.api_key, "accept": "application/json"},
+            headers={"accept": "application/json"},
             timeout=30.0,
-            follow_redirects=True,
+            follow_redirects=False,
         )
         self._base_url_checked = False
         self._instances: dict[str, str] = {}
@@ -161,7 +163,15 @@ class DataHubClient:
 
         for attempt in range(3):
             try:
-                response = self._client.get(url, params=params or None)
+                response = get_trusted(
+                    self._client,
+                    url,
+                    self.config.trusted_origins,
+                    headers={"apikey": self.config.api_key},
+                    params=params,
+                )
+            except OriginError as exc:
+                raise DataHubError(f"Refusing to send the API key: {exc}") from exc
             except httpx.HTTPError as exc:
                 last_error = exc
                 log.warning("request failed (attempt %d): %s", attempt + 1, exc)

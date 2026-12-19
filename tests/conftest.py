@@ -124,7 +124,8 @@ def fake_warnings() -> FakeWarningsClient:
 
 @pytest.fixture
 def config(tmp_path):
-    from weather_bureau_light.config import Config
+    from weather_bureau_light.config import DEFAULT_TRUSTED_ORIGINS, Config
+    from weather_bureau_light.origins import origin_set
 
     return Config(
         api_key="test-key",
@@ -133,6 +134,7 @@ def config(tmp_path):
         cache_ttl=900,
         site_catalogue_ttl=604800,
         default_site=None,
+        trusted_origins=DEFAULT_TRUSTED_ORIGINS | origin_set(["https://example.invalid"]),
     )
 
 
